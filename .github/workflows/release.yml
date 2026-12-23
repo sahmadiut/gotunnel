@@ -28,7 +28,7 @@ jobs:
         run: go test -race -count=1 ./...
 
   release:
-    name: Cross-Compile & Publish GitHub Release
+    name: Cross-Compile & Publish Linux GitHub Release
     needs: test
     runs-on: ubuntu-latest
     steps:
@@ -40,7 +40,7 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Build & package release archives
+      - name: Build & package Linux release archives
         run: |
           set -euo pipefail
           MODULE="github.com/sahmadiut/gotunnel"
@@ -51,42 +51,24 @@ jobs:
 
           mkdir -p dist
 
-          TARGETS=(
-            "linux amd64"
-            "linux arm64"
-            "darwin amd64"
-            "darwin arm64"
-            "windows amd64"
-          )
-
-          for target in "${TARGETS[@]}"; do
-            read -r GOOS GOARCH <<< "${target}"
-            EXT=""
-            if [ "${GOOS}" = "windows" ]; then
-              EXT=".exe"
-            fi
-
-            STAGE="dist/stage_${GOOS}_${GOARCH}"
+          for GOARCH in amd64 arm64; do
+            STAGE="dist/stage_linux_${GOARCH}"
             mkdir -p "${STAGE}/configs" "${STAGE}/deploy"
 
-            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
+            CGO_ENABLED=0 GOOS=linux GOARCH="${GOARCH}" \
               go build -trimpath -ldflags "${LDFLAGS}" \
-              -o "${STAGE}/gotunnel${EXT}" ./cmd/gotunnel
+              -o "${STAGE}/gotunnel" ./cmd/gotunnel
 
             cp README.md "${STAGE}/"
             cp configs/edge.example.yaml configs/exit.example.yaml "${STAGE}/configs/"
             cp deploy/gotunnel-edge.service deploy/gotunnel-exit.service "${STAGE}/deploy/"
 
-            ARCHIVE_BASE="gotunnel_${VERSION}_${GOOS}_${GOARCH}"
-            if [ "${GOOS}" = "windows" ]; then
-              (cd "${STAGE}" && zip -rq "../${ARCHIVE_BASE}.zip" .)
-            else
-              tar -C "${STAGE}" -czf "dist/${ARCHIVE_BASE}.tar.gz" .
-            fi
+            ARCHIVE="gotunnel_${VERSION}_linux_${GOARCH}.tar.gz"
+            tar -C "${STAGE}" -czf "dist/${ARCHIVE}" .
             rm -rf "${STAGE}"
           done
 
-          (cd dist && sha256sum *.tar.gz *.zip > checksums.txt)
+          (cd dist && sha256sum *.tar.gz > checksums.txt)
           ls -lh dist/
 
       - name: Publish GitHub Release
@@ -95,5 +77,4 @@ jobs:
           generate_release_notes: true
           files: |
             dist/*.tar.gz
-            dist/*.zip
             dist/checksums.txt

@@ -2,6 +2,20 @@
 
 GoTunnel is a single-binary, ECH-enabled reverse TCP tunnel written in Go. An **Exit** node behind NAT/firewalls dials out to a public **Edge** node over TLS 1.3 with static out-of-band Encrypted Client Hello (ECH) and uTLS browser mimicry, enabling high-throughput single-port and port-range TCP forwarding with two-stage decoy indistinguishability.
 
+## Quick Install (Linux)
+
+Install the latest release (`linux/amd64` or `linux/arm64`) to `/usr/local/bin/gotunnel`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sahmadiut/gotunnel/main/install.sh | bash
+```
+
+Install a specific version or into a custom directory (no `sudo` required):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sahmadiut/gotunnel/main/install.sh | VERSION=v0.1.0 INSTALL_DIR=$HOME/.local/bin bash
+```
+
 ## Architecture & Key Features
 
 - **Single Binary (`gotunnel`)**: Runs as `edge`, `exit`, or auto-detected `run`, plus `init`, `token`, `status`, and `version`.
@@ -123,10 +137,10 @@ sudo systemctl enable --now gotunnel-exit
 make lint        # gofmt + go vet
 make test        # go test -race -count=1 ./...
 make build       # static CGO_ENABLED=0 binary with embedded version metadata
-make cross-build # linux/darwin/windows amd64 + arm64 binaries in dist/
+make cross-build # linux/amd64 and linux/arm64 static binaries in dist/
 ```
 
-To trigger an automated cross-platform build and GitHub Release via `.github/workflows/release.yml`:
+To trigger an automated Linux release (`linux/amd64` + `linux/arm64`) via `.github/workflows/release.yml`:
 
 ```bash
 git push origin main
