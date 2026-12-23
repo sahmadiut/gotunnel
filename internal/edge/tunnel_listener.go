@@ -1,0 +1,260 @@
+package edge
+
+import (
+	"context"
+	"crypto/tls"
+	"fmt"
+	"log/slog"
+	"net"
+	"sync"
+	"sync/atomic"
+
+	"github.com/sahmadiut/gotunnel/internal/config"
+	gtcrypto "github.com/sahmadiut/gotunnel/internal/crypto"
+	"github.com/sahmadiut/gotunnel/internal/mux"
+	"github.com/sahmadiut/gotunnel/internal/transport"
+)
+
+// TunnelListener accepts incoming connections on Edge's public tunnel port (:443),
+// performs L4 ClientHello ECH inspection, TLS 1.3 ECH termination, EKM-HMAC auth,
+// two-stage decoy routing on any failure, and registers authenticated mux sessions.
+type TunnelListener struct {
+	cfg        *config.EdgeConfig
+	tlsCfg     *tls.Config
+	nonceCache *gtcrypto.NonceCache
+	decoy      *transport.DecoyRouter
+	pool       *SessionPool
+	control    *ControlServer
+	logger     *slog.Logger
+
+	ln      net.Listener
+	connSeq atomic.Uint64
+	wg      sync.WaitGroup
+	mu      sync.Mutex
+	closed  bool
+}
+
+// NewTunnelListener builds a TunnelListener with loaded certificates and ECH keys.
+// If tlsCfg is nil, certificates and ECH keys are loaded from cfg.TLS.
+func NewTunnelListener(
+	cfg *config.EdgeConfig,
+	tlsCfg *tls.Config,
+	pool *SessionPool,
+	control *ControlServer,
+	logger *slog.Logger,
+) (*TunnelListener, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	if tlsCfg == nil {
+		var err error
+		tlsCfg, err = buildEdgeTLSConfig(cfg.TLS)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	nonceCache := gtcrypto.NewNonceCache(
+		cfg.Auth.NonceCacheSize,
+		2*cfg.Auth.MaxClockSkew.Std(),
+		nil,
+	)
+
+	decoy := &transport.DecoyRouter{
+		TLSAddr:      cfg.Decoy.TLSAddr,
+		HTTPUpstream: cfg.Decoy.HTTPUpstream,
+		DialTimeout:  cfg.Decoy.DialTimeout.Std(),
+	}
+
+	return &TunnelListener{
+		cfg:        cfg,
+		tlsCfg:     tlsCfg,
+		nonceCache: nonceCache,
+		decoy:      decoy,
+		pool:       pool,
+		control:    control,
+		logger:     logger,
+	}, nil
+}
+
+func buildEdgeTLSConfig(tcfg config.EdgeTLSConfig) (*tls.Config, error) {
+	innerCert, err := tls.LoadX509KeyPair(tcfg.CertFile, tcfg.KeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("load inner TLS certificate: %w", err)
+	}
+	certs := []tls.Certificate{innerCert}
+	if tcfg.OuterCertFile != "" && tcfg.OuterKeyFile != "" {
+		outerCert, err := tls.LoadX509KeyPair(tcfg.OuterCertFile, tcfg.OuterKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("load outer TLS certificate: %w", err)
+		}
+		certs = append(certs, outerCert)
+	}
+
+	echKeys, err := gtcrypto.BuildServerECHKeys(tcfg.ECHConfigList, tcfg.ECHPrivateKey)
+	if err != nil {
+		return nil, fmt.Errorf("build server ECH keys: %w", err)
+	}
+
+	return &tls.Config{
+		MinVersion:               tls.VersionTLS13,
+		Certificates:             certs,
+		EncryptedClientHelloKeys: echKeys,
+	}, nil
+}
+
+// DecoyRouter exposes the underlying DecoyRouter (including Stage 1/2 hit counters).
+func (t *TunnelListener) DecoyRouter() *transport.DecoyRouter {
+	return t.decoy
+}
+
+// Listen binds the Edge tunnel TCP listener using Linux/platform socket options.
+func (t *TunnelListener) Listen(ctx context.Context) (net.Addr, error) {
+	lc := transport.NewListenConfig(transport.SocketOptions{
+		TCPUserTimeout:    t.cfg.Resilience.TCPUserTimeout.Std(),
+		KeepAliveIdle:     t.cfg.Resilience.TCPKeepaliveIdle.Std(),
+		KeepAliveInterval: t.cfg.Resilience.TCPKeepaliveInterval.Std(),
+		KeepAliveCount:    t.cfg.Resilience.TCPKeepaliveCount,
+	})
+	ln, err := lc.Listen(ctx, "tcp", t.cfg.Listen.TunnelAddr)
+	if err != nil {
+		return nil, fmt.Errorf("listen tunnel addr %s: %w", t.cfg.Listen.TunnelAddr, err)
+	}
+	t.mu.Lock()
+	t.ln = ln
+	t.mu.Unlock()
+	return ln.Addr(), nil
+}
+
+// Serve accepts incoming tunnel connections until ctx is cancelled or Close is called.
+func (t *TunnelListener) Serve(ctx context.Context) error {
+	t.mu.Lock()
+	ln := t.ln
+	t.mu.Unlock()
+	if ln == nil {
+		if _, err := t.Listen(ctx); err != nil {
+			return err
+		}
+		t.mu.Lock()
+		ln = t.ln
+		t.mu.Unlock()
+	}
+
+	stop := context.AfterFunc(ctx, func() {
+		_ = t.Close()
+	})
+	defer stop()
+
+	for {
+		rawConn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil || t.isClosed() {
+				t.wg.Wait()
+				return nil
+			}
+			t.logger.Warn("tunnel listener accept error", "err", err)
+			continue
+		}
+
+		t.wg.Add(1)
+		go func(c net.Conn) {
+			defer t.wg.Done()
+			t.handleConn(ctx, c)
+		}(rawConn)
+	}
+}
+
+// Close closes the underlying listener.
+func (t *TunnelListener) Close() error {
+	t.mu.Lock()
+	t.closed = true
+	ln := t.ln
+	t.mu.Unlock()
+	if ln != nil {
+		return ln.Close()
+	}
+	return nil
+}
+
+func (t *TunnelListener) isClosed() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.closed
+}
+
+func (t *TunnelListener) handleConn(ctx context.Context, rawConn net.Conn) {
+	peeked, info, err := transport.InspectClientHello(rawConn, t.cfg.Decoy.PeekTimeout.Std())
+	if err != nil {
+		_ = rawConn.Close()
+		return
+	}
+
+	// Stage 1: Non-TLS or non-ECH traffic splices directly to L4 TLS decoy.
+	if !info.IsTLS || !info.HasECH {
+		_ = t.decoy.SpliceToTLSDecoy(ctx, peeked)
+		return
+	}
+
+	// TLS 1.3 + ECH termination.
+	tlsConn := tls.Server(peeked, t.tlsCfg)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		_ = tlsConn.Close()
+		return
+	}
+
+	cs := tlsConn.ConnectionState()
+	// Stage 2: GREASE ECH or non-matching inner SNI falls back silently to HTTP decoy.
+	if !cs.ECHAccepted || cs.ServerName != t.cfg.TLS.InnerSNI {
+		_ = t.decoy.FallbackToHTTPDecoy(ctx, tlsConn, nil)
+		return
+	}
+
+	// EKM-HMAC mutual authentication.
+	_, buffered, err := gtcrypto.ServerHandshake(tlsConn, &cs, gtcrypto.ServerAuthConfig{
+		Secret:       []byte(t.cfg.Auth.Secret),
+		MaxClockSkew: t.cfg.Auth.MaxClockSkew.Std(),
+		AuthTimeout:  t.cfg.Auth.AuthTimeout.Std(),
+		NonceCache:   t.nonceCache,
+	})
+	if err != nil {
+		_ = t.decoy.FallbackToHTTPDecoy(ctx, tlsConn, buffered)
+		return
+	}
+
+	muxSess, err := mux.NewServer(tlsConn, mux.Config{
+		Engine:            t.cfg.Pool.Mux,
+		KeepAliveInterval: t.cfg.Resilience.SmuxKeepaliveInterval.Std(),
+		KeepAliveTimeout:  t.cfg.Resilience.SmuxKeepaliveTimeout.Std(),
+		MaxReceiveBuffer:  t.cfg.Performance.SmuxMaxRecvBuffer,
+		MaxStreamBuffer:   t.cfg.Performance.SmuxMaxStreamBuffer,
+	})
+	if err != nil {
+		_ = tlsConn.Close()
+		return
+	}
+
+	id := fmt.Sprintf("sess-%d", t.connSeq.Add(1))
+	ps := &PooledSession{
+		ID:      id,
+		Session: muxSess,
+	}
+	t.pool.Add(ps)
+	defer func() {
+		t.pool.Remove(id)
+		_ = muxSess.Close()
+	}()
+
+	// Accept inbound streams opened by Exit on this session (used for Control Channel attach & failover).
+	for {
+		stream, err := muxSess.AcceptStream()
+		if err != nil {
+			return
+		}
+		t.wg.Add(1)
+		go func(st mux.MuxStream) {
+			defer t.wg.Done()
+			t.control.ServeStream(ctx, st)
+		}(stream)
+	}
+}

@@ -14,7 +14,7 @@ import (
 )
 
 func TestDecoyRouter_Stage1_SpliceToTLSDecoy(t *testing.T) {
-	// Local mock decoy server that echoes a banner after receiving client bytes.
+	// Local mock decoy server that echoes a banner after receiving all client bytes.
 	decoyLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen decoy: %v", err)
@@ -27,9 +27,8 @@ func TestDecoyRouter_Stage1_SpliceToTLSDecoy(t *testing.T) {
 			return
 		}
 		defer func() { _ = conn.Close() }()
-		buf := make([]byte, 64)
-		n, _ := conn.Read(buf)
-		_, _ = conn.Write([]byte("DECOY_ECHO:" + string(buf[:n])))
+		data, _ := io.ReadAll(conn)
+		_, _ = conn.Write([]byte("DECOY_ECHO:" + string(data)))
 	}()
 
 	router := &DecoyRouter{

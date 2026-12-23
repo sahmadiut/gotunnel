@@ -129,11 +129,16 @@ func TestCLI_Version(t *testing.T) {
 	}
 }
 
-func TestCLI_StubsReturnClearError(t *testing.T) {
-	for _, sub := range []string{"run", "edge", "exit", "status"} {
+func TestCLI_RunRequiresConfigAndStatusStub(t *testing.T) {
+	for _, sub := range []string{"run", "edge", "exit"} {
 		_, err := runCLI(t, sub)
-		if err == nil || !strings.Contains(err.Error(), "not yet implemented") {
-			t.Errorf("subcommand %q expected 'not yet implemented' error, got: %v", sub, err)
+		if err == nil || !strings.Contains(err.Error(), "--config") {
+			t.Errorf("subcommand %q expected '--config' required error, got: %v", sub, err)
 		}
+	}
+
+	_, err := runCLI(t, "status")
+	if err == nil || !strings.Contains(err.Error(), "not yet implemented") {
+		t.Errorf("status expected 'not yet implemented' error, got: %v", err)
 	}
 }
