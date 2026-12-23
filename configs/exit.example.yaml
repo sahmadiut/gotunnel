@@ -1,0 +1,63 @@
+# GoTunnel Exit Configuration Example
+# Generate directly from an Edge Join Token via:
+#   gotunnel init exit --token GTK1.... --out /etc/gotunnel/exit.yaml
+
+mode: exit
+
+server:
+  addr: "edge.example.com:443"
+  admin_socket: "/run/gotunnel/exit.sock"
+
+tls:
+  engine: "utls"        # "utls" (browser mimicry) or "stdlib"
+  fingerprint: "chrome" # chrome | firefox | safari | randomized
+  inner_sni: "tunnel.internal"
+  outer_sni: "cdn.example.com"
+  ech_config_list: "<base64-ech-config-list>"
+  insecure_skip_verify: true
+
+auth:
+  secret: "<replace-with-64-char-hex-secret>"
+
+pool:
+  size: 8
+  mux: "smux" # "smux" or "h2" (must match Edge)
+  prewarm: true
+  dial_timeout: "10s"
+  reconnect_min_backoff: "200ms"
+  reconnect_max_backoff: "10s"
+  reconnect_multiplier: 1.8
+
+resilience:
+  tcp_user_timeout: "15s"
+  tcp_keepalive_idle: "15s"
+  tcp_keepalive_interval: "5s"
+  tcp_keepalive_count: 3
+  smux_keepalive_interval: "10s"
+  smux_keepalive_timeout: "30s"
+  heartbeat_interval: "2s"
+  heartbeat_timeout: "6s"
+  grace_period: "4s"
+
+# Optional per-rule local target overrides (keyed by Edge forward rule name)
+target_overrides:
+  ssh:
+    target: "127.0.0.1:22"
+    dial_timeout: "5s"
+  app-range-100:
+    target_host: "127.0.0.1"
+    target_range: "20000-20099"
+
+performance:
+  copy_buffer_size: 32768
+  smux_max_recv_buffer: 4194304
+  smux_max_stream_buffer: 1048576
+
+logging:
+  level: "info"
+  format: "text" # "text" or "json"
+  file: ""
+  max_size_mb: 50
+  max_backups: 5
+  max_age_days: 14
+  compress: true

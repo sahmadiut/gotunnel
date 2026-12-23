@@ -1,0 +1,21 @@
+[Unit]
+Description=GoTunnel Edge Server (ECH Reverse TCP Tunnel)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/gotunnel edge -c /etc/gotunnel/edge.yaml
+Restart=always
+RestartSec=2s
+LimitNOFILE=1048576
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+RuntimeDirectory=gotunnel
+RuntimeDirectoryMode=0750
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/run/gotunnel /var/log/gotunnel
+
+[Install]
+WantedBy=multi-user.target

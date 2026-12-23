@@ -1,0 +1,19 @@
+[Unit]
+Description=GoTunnel Exit Client (ECH Reverse TCP Tunnel)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/gotunnel exit -c /etc/gotunnel/exit.yaml
+Restart=always
+RestartSec=2s
+LimitNOFILE=1048576
+RuntimeDirectory=gotunnel
+RuntimeDirectoryMode=0750
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/run/gotunnel /var/log/gotunnel
+
+[Install]
+WantedBy=multi-user.target
