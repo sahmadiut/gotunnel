@@ -101,12 +101,11 @@ func runEdgeWithConfig(parentCtx context.Context, cfg *config.EdgeConfig, logLev
 	if err != nil {
 		return err
 	}
-	srv.SetVersion(Version)
+	srv.SetBuildInfo(Version, Commit)
 
 	ctx, stop := signal.NotifyContext(parentCtx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	logger.Info("starting GoTunnel Edge", "tunnel_addr", cfg.Listen.TunnelAddr, "mux", cfg.Pool.Mux)
 	return srv.Run(ctx)
 }
 
@@ -138,11 +137,10 @@ func runExitWithConfig(parentCtx context.Context, cfg *config.ExitConfig, logLev
 	if err != nil {
 		return err
 	}
-	cli.SetVersion(Version)
+	cli.SetBuildInfo(Version, Commit)
 
 	ctx, stop := signal.NotifyContext(parentCtx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	logger.Info("starting GoTunnel Exit", "server_addr", cfg.Server.Addr, "pool_size", cfg.Pool.Size, "mux", cfg.Pool.Mux)
 	return cli.Run(ctx)
 }

@@ -274,7 +274,7 @@ func (f *Forwarder) HandleStream(ctx context.Context, stream mux.MuxStream) {
 
 	hdr, err := protocol.ReadStreamHeader(stream)
 	if err != nil {
-		f.logger.Warn("read stream header failed", "err", err)
+		f.logger.Debug("read stream header failed", "err", err)
 		return
 	}
 
@@ -298,7 +298,7 @@ func (f *Forwarder) HandleStream(ctx context.Context, stream mux.MuxStream) {
 
 	targetAddr, dialTimeout, ruleName, err := f.ResolveTarget(hdr)
 	if err != nil {
-		f.logger.Warn("resolve stream target failed", "rule_id", hdr.RuleID, "offset", hdr.PortOffset, "err", err)
+		f.logger.Debug("resolve stream target failed", "rule_id", hdr.RuleID, "offset", hdr.PortOffset, "err", err)
 		return
 	}
 
@@ -312,7 +312,7 @@ func (f *Forwarder) HandleStream(ctx context.Context, stream mux.MuxStream) {
 	dialer := transport.NewDialer(dialTimeout, f.sockOpts)
 	targetConn, err := dialer.DialContext(ctx, "tcp", targetAddr)
 	if err != nil {
-		f.logger.Warn("dial target failed", logging.Rule(ruleName), "target", targetAddr, "err", err)
+		f.logger.Debug("dial target failed", logging.Rule(ruleName), "target", targetAddr, "err", err)
 		return
 	}
 	defer func() { _ = targetConn.Close() }()

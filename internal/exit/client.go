@@ -26,6 +26,7 @@ type Client struct {
 	logger        *slog.Logger
 	startedAt     time.Time
 	version       string
+	commit        string
 
 	mu           sync.Mutex
 	stopCancel   context.CancelFunc
@@ -58,6 +59,7 @@ func NewClient(cfg *config.ExitConfig, logger *slog.Logger) (*Client, error) {
 		logger:        logger,
 		startedAt:     time.Now(),
 		version:       "dev",
+		commit:        "none",
 	}
 
 	backoffCfg := BackoffConfig{
@@ -74,6 +76,12 @@ func NewClient(cfg *config.ExitConfig, logger *slog.Logger) (*Client, error) {
 		c.serveSlot,
 		logger,
 	)
+	c.pool.SetLogMeta(PoolLogMeta{
+		ServerAddr:          cfg.Server.Addr,
+		Mux:                 cfg.Pool.Mux,
+		TLSEngine:           cfg.TLS.Engine,
+		DialSummaryInterval: defaultDialSummaryInterval,
+	})
 	c.control = NewControlClient(
 		c.pool,
 		c.forwarder,
@@ -85,10 +93,20 @@ func NewClient(cfg *config.ExitConfig, logger *slog.Logger) (*Client, error) {
 	return c, nil
 }
 
-// SetVersion sets the build version string reported by the AdminServer.
+// SetVersion sets the build version string reported by the AdminServer and startup logs.
 func (c *Client) SetVersion(v string) {
 	if v != "" {
 		c.version = v
+	}
+}
+
+// SetBuildInfo sets the build version and commit hash reported in startup logs and AdminServer.
+func (c *Client) SetBuildInfo(version, commit string) {
+	if version != "" {
+		c.version = version
+	}
+	if commit != "" {
+		c.commit = commit
 	}
 }
 
@@ -130,8 +148,26 @@ func (c *Client) Status(verbose bool) admin.StatusResponse {
 	}
 }
 
-// Start starts the local AdminServer, launches all per-slot pool supervisors concurrently,
-// and starts ControlClient in the background.
+func (c *Client) logStartupSummary() {
+	c.logger.Info("GoTunnel Exit started",
+		"version", c.version,
+		"commit", c.commit,
+		"mode", config.ModeExit,
+		"server_addr", c.cfg.Server.Addr,
+		"pool_size", c.cfg.Pool.Size,
+		"tls_engine", c.cfg.TLS.Engine,
+		"fingerprint", c.cfg.TLS.Fingerprint,
+		"mux", c.cfg.Pool.Mux,
+		"admin_socket", c.cfg.Server.AdminSocket,
+	)
+	c.logger.Info("connecting to Edge",
+		"server_addr", c.cfg.Server.Addr,
+		"pool_target", c.cfg.Pool.Size,
+	)
+}
+
+// Start starts the local AdminServer, logs the startup summary, launches all per-slot pool supervisors
+// concurrently, and starts ControlClient in the background.
 func (c *Client) Start(_ context.Context) error {
 	stopCtx, stopCancel := context.WithCancel(context.Background())
 
@@ -146,6 +182,7 @@ func (c *Client) Start(_ context.Context) error {
 		}
 	}
 
+	c.logStartupSummary()
 	c.pool.Start(stopCtx)
 
 	c.wg.Add(1)

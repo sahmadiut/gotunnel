@@ -267,6 +267,18 @@ func (c *ControlClient) runControlStream(ctx context.Context, stream mux.MuxStre
 					Version:   ps.Version,
 					RuleCount: len(ps.Rules),
 				})
+				totalPorts := 0
+				for _, r := range ps.Rules {
+					if r.ListenEnd >= r.ListenStart {
+						totalPorts += int(r.ListenEnd-r.ListenStart) + 1
+					} else {
+						totalPorts++
+					}
+				}
+				c.logger.Info("synced forward rules from Edge",
+					"rule_count", len(ps.Rules),
+					"total_ports", totalPorts,
+				)
 				c.syncedOnce.Do(func() { close(c.syncedOnceCh) })
 			}
 		case protocol.MsgHeartbeatAck:

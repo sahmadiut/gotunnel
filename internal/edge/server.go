@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"strconv"
 	"sync"
 	"time"
 
@@ -26,6 +27,7 @@ type Server struct {
 	logger    *slog.Logger
 	startedAt time.Time
 	version   string
+	commit    string
 
 	shutdownOnce sync.Once
 }
@@ -63,15 +65,26 @@ func NewServer(cfg *config.EdgeConfig, tlsCfg *tls.Config, logger *slog.Logger) 
 		logger:    logger,
 		startedAt: time.Now(),
 		version:   "dev",
+		commit:    "none",
 	}
 	s.adminSrv = admin.NewServer(cfg.Listen.AdminSocket, s.Status)
 	return s, nil
 }
 
-// SetVersion sets the build version string reported by the AdminServer.
+// SetVersion sets the build version string reported by the AdminServer and startup logs.
 func (s *Server) SetVersion(v string) {
 	if v != "" {
 		s.version = v
+	}
+}
+
+// SetBuildInfo sets the build version and commit hash reported in startup logs and AdminServer.
+func (s *Server) SetBuildInfo(version, commit string) {
+	if version != "" {
+		s.version = version
+	}
+	if commit != "" {
+		s.commit = commit
 	}
 }
 
@@ -121,8 +134,41 @@ func (s *Server) Status(verbose bool) admin.StatusResponse {
 	}
 }
 
+func formatRuleSummary(r config.ResolvedForwardRule) string {
+	if r.ListenStart == r.ListenEnd && len(r.ActivePorts) == 1 {
+		listenAddr := net.JoinHostPort(r.ListenIP, strconv.Itoa(int(r.ListenStart)))
+		targetAddr := net.JoinHostPort(r.TargetHost, strconv.Itoa(int(r.TargetStart)))
+		return fmt.Sprintf("listening forward rule: %s (%s -> %s)", r.Name, listenAddr, targetAddr)
+	}
+	listenSpec := fmt.Sprintf("%s:%d-%d", r.ListenIP, r.ListenStart, r.ListenEnd)
+	targetSpec := fmt.Sprintf("%s:%d-%d", r.TargetHost, r.TargetStart, r.TargetEnd)
+	if r.TargetStart == r.TargetEnd {
+		targetSpec = net.JoinHostPort(r.TargetHost, strconv.Itoa(int(r.TargetStart)))
+	}
+	return fmt.Sprintf("listening forward rule: %s (%s -> %s, %d ports)", r.Name, listenSpec, targetSpec, len(r.ActivePorts))
+}
+
+func (s *Server) logStartupSummary(boundTunnelAddr string) {
+	s.logger.Info("GoTunnel Edge started",
+		"version", s.version,
+		"commit", s.commit,
+		"mode", config.ModeEdge,
+		"tunnel_addr", boundTunnelAddr,
+		"mux", s.cfg.Pool.Mux,
+		"outer_sni", s.cfg.TLS.OuterSNI,
+		"inner_sni", s.cfg.TLS.InnerSNI,
+		"grace_period", s.cfg.Resilience.GracePeriod.Std().String(),
+		"grace_queue_size", s.cfg.Resilience.GraceQueueSize,
+		"admin_socket", s.cfg.Listen.AdminSocket,
+	)
+	for _, r := range s.rules {
+		s.logger.Info(formatRuleSummary(r))
+	}
+	s.logger.Info("waiting for Exit node to connect", "tunnel_addr", boundTunnelAddr)
+}
+
 // StartListeners binds the tunnel listener, forward listeners, and local admin Unix socket,
-// returning the bound tunnel address.
+// logs the startup summary, and returns the bound tunnel address.
 func (s *Server) StartListeners(ctx context.Context) (net.Addr, error) {
 	tunnelAddr, err := s.tunnel.Listen(ctx)
 	if err != nil {
@@ -138,6 +184,7 @@ func (s *Server) StartListeners(ctx context.Context) (net.Addr, error) {
 				"socket", s.adminSrv.SocketPath(), "err", err)
 		}
 	}
+	s.logStartupSummary(tunnelAddr.String())
 	return tunnelAddr, nil
 }
 

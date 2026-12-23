@@ -16,8 +16,9 @@ import (
 
 // ControlServer handles the Edge side of the Control Channel (PortSync, Heartbeat, PoolStats, Drain).
 type ControlServer struct {
-	logger *slog.Logger
-	rules  []protocol.RuleDescriptor
+	logger     *slog.Logger
+	rules      []protocol.RuleDescriptor
+	totalPorts int
 
 	syncVersion atomic.Uint64
 	mu          sync.RWMutex
@@ -34,7 +35,9 @@ func NewControlServer(rules []config.ResolvedForwardRule, logger *slog.Logger) *
 		logger = slog.Default()
 	}
 	descs := make([]protocol.RuleDescriptor, 0, len(rules))
+	totalPorts := 0
 	for _, r := range rules {
+		totalPorts += len(r.ActivePorts)
 		descs = append(descs, protocol.RuleDescriptor{
 			RuleID:          r.RuleID,
 			Name:            r.Name,
@@ -47,8 +50,9 @@ func NewControlServer(rules []config.ResolvedForwardRule, logger *slog.Logger) *
 		})
 	}
 	cs := &ControlServer{
-		logger: logger,
-		rules:  descs,
+		logger:     logger,
+		rules:      descs,
+		totalPorts: totalPorts,
 	}
 	cs.syncVersion.Store(1)
 	return cs
@@ -121,7 +125,7 @@ func (c *ControlServer) ServeStream(ctx context.Context, stream mux.MuxStream) {
 		Version: c.syncVersion.Load(),
 		Rules:   c.rules,
 	}); err != nil {
-		c.logger.Warn("failed to send initial PortSync", "err", err)
+		c.logger.Debug("failed to send initial PortSync", "err", err)
 		return
 	}
 
@@ -138,7 +142,10 @@ func (c *ControlServer) ServeStream(ctx context.Context, stream mux.MuxStream) {
 				c.mu.Lock()
 				c.lastSyncAck = ack
 				c.mu.Unlock()
-				c.logger.Debug("received PortSyncAck", "version", ack.Version, "rule_count", ack.RuleCount)
+				c.logger.Info("synced forward rules to Exit",
+					"rule_count", ack.RuleCount,
+					"total_ports", c.totalPorts,
+				)
 			}
 		case protocol.MsgHeartbeat:
 			var hb protocol.HeartbeatPayload

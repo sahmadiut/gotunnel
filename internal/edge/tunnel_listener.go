@@ -131,7 +131,7 @@ func (t *TunnelListener) Listen(ctx context.Context) (net.Addr, error) {
 }
 
 // Serve accepts incoming tunnel connections until ctx is cancelled or Close is called.
-// Active sessions remain alive until the caller completes graceful Drain and calls CloseSessions/Wait.
+// Active sessions remain alive until the caller completes graceful Drain and calls CancelConnections.
 func (t *TunnelListener) Serve(ctx context.Context) error {
 	t.mu.Lock()
 	ln := t.ln
@@ -160,7 +160,7 @@ func (t *TunnelListener) Serve(ctx context.Context) error {
 			if ctx.Err() != nil || t.isClosed() {
 				return nil
 			}
-			t.logger.Warn("tunnel listener accept error", "err", err)
+			t.logger.Debug("tunnel listener accept error", "err", err)
 			continue
 		}
 
@@ -202,7 +202,57 @@ func (t *TunnelListener) isClosed() bool {
 	return t.closed
 }
 
+func roleLabel(role byte) string {
+	switch role {
+	case gtcrypto.RoleControl:
+		return "control"
+	case gtcrypto.RoleData:
+		return "data"
+	default:
+		return fmt.Sprintf("0x%02x", role)
+	}
+}
+
+func logEdgeSessionJoined(logger *slog.Logger, id string, prevCount, newCount int, remoteAddr, role string) {
+	if prevCount == 0 && newCount > 0 {
+		logger.Info("tunnel UP: Exit connected",
+			"session_id", id,
+			"healthy_sessions", newCount,
+			"remote_addr", remoteAddr,
+			"role", role,
+		)
+		return
+	}
+	logger.Info("exit session joined",
+		"session_id", id,
+		"healthy_sessions", newCount,
+		"remote_addr", remoteAddr,
+		"role", role,
+	)
+}
+
+func logEdgeSessionLeft(logger *slog.Logger, id string, prevCount, newCount int) {
+	if prevCount > 0 && newCount == 0 {
+		logger.Warn("tunnel DOWN: all Exit sessions disconnected, waiting for reconnect",
+			"session_id", id,
+			"healthy_sessions", 0,
+		)
+		return
+	}
+	if prevCount > newCount {
+		logger.Warn("exit session disconnected",
+			"session_id", id,
+			"healthy_sessions", newCount,
+		)
+	}
+}
+
 func (t *TunnelListener) handleConn(ctx context.Context, rawConn net.Conn) {
+	remoteAddr := ""
+	if rawConn.RemoteAddr() != nil {
+		remoteAddr = rawConn.RemoteAddr().String()
+	}
+
 	peeked, info, err := transport.InspectClientHello(rawConn, t.cfg.Decoy.PeekTimeout.Std())
 	if err != nil {
 		_ = rawConn.Close()
@@ -230,7 +280,7 @@ func (t *TunnelListener) handleConn(ctx context.Context, rawConn net.Conn) {
 	}
 
 	// EKM-HMAC mutual authentication.
-	_, buffered, err := gtcrypto.ServerHandshake(tlsConn, &cs, gtcrypto.ServerAuthConfig{
+	role, buffered, err := gtcrypto.ServerHandshake(tlsConn, &cs, gtcrypto.ServerAuthConfig{
 		Secret:       []byte(t.cfg.Auth.Secret),
 		MaxClockSkew: t.cfg.Auth.MaxClockSkew.Std(),
 		AuthTimeout:  t.cfg.Auth.AuthTimeout.Std(),
@@ -259,10 +309,13 @@ func (t *TunnelListener) handleConn(ctx context.Context, rawConn net.Conn) {
 		ID:      id,
 		Session: muxSess,
 	}
-	t.pool.Add(ps)
+	prevCount, newCount := t.pool.AddSession(ps)
+	logEdgeSessionJoined(t.logger, id, prevCount, newCount, remoteAddr, roleLabel(role))
+
 	defer func() {
-		t.pool.Remove(id)
+		prev, curr := t.pool.RemoveSession(id)
 		_ = muxSess.Close()
+		logEdgeSessionLeft(t.logger, id, prev, curr)
 	}()
 
 	// Accept inbound streams opened by Exit on this session (used for Control Channel attach & failover).

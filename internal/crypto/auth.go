@@ -72,7 +72,7 @@ func ServerHandshake(conn net.Conn, exporter EKMExporter, cfg ServerAuthConfig) 
 		nowFn = time.Now
 	}
 
-	if err := conn.SetDeadline(nowFn().Add(cfg.AuthTimeout)); err != nil {
+	if err := conn.SetDeadline(time.Now().Add(cfg.AuthTimeout)); err != nil {
 		return 0, nil, fmt.Errorf("set auth deadline: %w", err)
 	}
 	defer func() { _ = conn.SetDeadline(time.Time{}) }()
@@ -166,7 +166,7 @@ func ClientHandshake(conn net.Conn, exporter EKMExporter, cfg ClientAuthConfig) 
 		nowFn = time.Now
 	}
 
-	if err := conn.SetDeadline(nowFn().Add(cfg.AuthTimeout)); err != nil {
+	if err := conn.SetDeadline(time.Now().Add(cfg.AuthTimeout)); err != nil {
 		return fmt.Errorf("set auth deadline: %w", err)
 	}
 	defer func() { _ = conn.SetDeadline(time.Time{}) }()

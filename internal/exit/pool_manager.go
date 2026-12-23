@@ -2,6 +2,7 @@ package exit
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"math"
 	"math/rand/v2"
@@ -14,10 +15,11 @@ import (
 )
 
 const (
-	defaultBackoffBase       = 200 * time.Millisecond
-	defaultBackoffMax        = 10 * time.Second
-	defaultBackoffMultiplier = 1.8
-	defaultHealthyReset      = 5 * time.Second
+	defaultBackoffBase         = 200 * time.Millisecond
+	defaultBackoffMax          = 10 * time.Second
+	defaultBackoffMultiplier   = 1.8
+	defaultHealthyReset        = 5 * time.Second
+	defaultDialSummaryInterval = 15 * time.Second
 )
 
 // BackoffConfig configures per-slot Exponential Backoff + Full Jitter reconnect delays.
@@ -95,6 +97,14 @@ type PoolManagerStats struct {
 	LastError      string
 }
 
+// PoolLogMeta supplies display metadata for Exit pool lifecycle logs.
+type PoolLogMeta struct {
+	ServerAddr          string
+	Mux                 string
+	TLSEngine           string
+	DialSummaryInterval time.Duration
+}
+
 // DialSlotFunc establishes one authenticated multiplexed session for a given slot index and role.
 type DialSlotFunc func(ctx context.Context, slotIdx int, role byte) (mux.MuxSession, error)
 
@@ -109,12 +119,15 @@ type PoolManager struct {
 	dialFn  DialSlotFunc
 	serveFn ServeSessionFunc
 	logger  *slog.Logger
+	meta    PoolLogMeta
 
-	mu             sync.RWMutex
-	slots          []mux.MuxSession
-	lastError      string
-	reconnectCount atomic.Uint64
-	draining       atomic.Bool
+	mu                   sync.RWMutex
+	slots                []mux.MuxSession
+	lastError            string
+	reconnectCount       atomic.Uint64
+	draining             atomic.Bool
+	downWarned           atomic.Bool
+	dialFailuresInWindow atomic.Uint64
 
 	cancelMu   sync.Mutex
 	stopCancel context.CancelFunc
@@ -143,11 +156,24 @@ func NewPoolManager(
 		dialFn:  dialFn,
 		serveFn: serveFn,
 		logger:  logger,
-		slots:   make([]mux.MuxSession, size),
+		meta: PoolLogMeta{
+			DialSummaryInterval: defaultDialSummaryInterval,
+		},
+		slots: make([]mux.MuxSession, size),
 	}
 }
 
-// Start launches all per-slot supervisor goroutines concurrently.
+// SetLogMeta configures display metadata and dial-failure summary interval for lifecycle logging.
+func (pm *PoolManager) SetLogMeta(meta PoolLogMeta) {
+	if meta.DialSummaryInterval <= 0 {
+		meta.DialSummaryInterval = defaultDialSummaryInterval
+	}
+	pm.mu.Lock()
+	pm.meta = meta
+	pm.mu.Unlock()
+}
+
+// Start launches all per-slot supervisor goroutines concurrently plus the rate-limited dial-failure reporter.
 func (pm *PoolManager) Start(ctx context.Context) {
 	stopCtx, stopCancel := context.WithCancel(ctx)
 	pm.cancelMu.Lock()
@@ -160,6 +186,103 @@ func (pm *PoolManager) Start(ctx context.Context) {
 			defer pm.wg.Done()
 			pm.superviseSlot(stopCtx, slotIdx)
 		}(i)
+	}
+
+	pm.wg.Add(1)
+	go func() {
+		defer pm.wg.Done()
+		pm.runDialFailureSummary(stopCtx)
+	}()
+}
+
+func (pm *PoolManager) healthyCountLocked() int {
+	healthy := 0
+	for _, s := range pm.slots {
+		if s != nil && !s.IsClosed() {
+			healthy++
+		}
+	}
+	return healthy
+}
+
+func (pm *PoolManager) runDialFailureSummary(ctx context.Context) {
+	pm.mu.RLock()
+	interval := pm.meta.DialSummaryInterval
+	pm.mu.RUnlock()
+	if interval <= 0 {
+		interval = defaultDialSummaryInterval
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if pm.draining.Load() {
+				continue
+			}
+			failures := pm.dialFailuresInWindow.Swap(0)
+			if failures == 0 {
+				continue
+			}
+			pm.mu.RLock()
+			healthy := pm.healthyCountLocked()
+			lastErr := pm.lastError
+			serverAddr := pm.meta.ServerAddr
+			pm.mu.RUnlock()
+			if healthy == 0 {
+				pm.logger.Warn("still unable to reach Edge; reconnecting",
+					"server_addr", serverAddr,
+					"healthy", fmt.Sprintf("0/%d", pm.size),
+					"failed_attempts", failures,
+					"last_err", lastErr,
+					"interval", interval.String(),
+				)
+			}
+		}
+	}
+}
+
+func (pm *PoolManager) logSlotConnected(prev, curr int) {
+	pm.mu.RLock()
+	meta := pm.meta
+	pm.mu.RUnlock()
+
+	healthyStr := fmt.Sprintf("%d/%d", curr, pm.size)
+	if prev == 0 && curr > 0 {
+		pm.logger.Info("tunnel UP: connected to Edge",
+			"server_addr", meta.ServerAddr,
+			"healthy", healthyStr,
+		)
+	}
+	if curr == pm.size && prev < pm.size {
+		pm.logger.Info("tunnel pool ready",
+			"healthy", healthyStr,
+			"mux", meta.Mux,
+			"tls_engine", meta.TLSEngine,
+		)
+	}
+}
+
+func (pm *PoolManager) logSlotDisconnected(slotIdx, prev, curr int) {
+	if pm.draining.Load() {
+		return
+	}
+	healthyStr := fmt.Sprintf("%d/%d", curr, pm.size)
+	if prev > 0 && curr == 0 {
+		pm.logger.Warn("tunnel DOWN: all sessions disconnected, reconnecting",
+			"slot", slotIdx,
+			"healthy", healthyStr,
+		)
+		return
+	}
+	if curr < prev && curr > 0 {
+		pm.logger.Warn("tunnel degraded",
+			"slot", slotIdx,
+			"healthy", healthyStr,
+		)
 	}
 }
 
@@ -184,12 +307,22 @@ func (pm *PoolManager) superviseSlot(ctx context.Context, slotIdx int) {
 			}
 			pm.mu.Lock()
 			pm.lastError = err.Error()
+			healthy := pm.healthyCountLocked()
+			serverAddr := pm.meta.ServerAddr
 			pm.mu.Unlock()
 			pm.reconnectCount.Add(1)
 
 			delay := ComputeBackoff(attempt, pm.backoff, nil)
-			pm.logger.Warn("exit pool slot dial failed; backing off",
-				"slot", slotIdx, "attempt", attempt, "backoff", delay, "err", err)
+			if healthy == 0 && pm.downWarned.CompareAndSwap(false, true) {
+				pm.logger.Warn("failed to connect to Edge; retrying with backoff",
+					"server_addr", serverAddr,
+					"err", err,
+				)
+			} else {
+				pm.dialFailuresInWindow.Add(1)
+				pm.logger.Debug("exit pool slot dial failed; backing off",
+					"slot", slotIdx, "attempt", attempt, "backoff", delay, "err", err)
+			}
 			attempt++
 
 			timer := time.NewTimer(delay)
@@ -209,8 +342,14 @@ func (pm *PoolManager) superviseSlot(ctx context.Context, slotIdx int) {
 		connectedAt := time.Now()
 
 		pm.mu.Lock()
+		prevHealthy := pm.healthyCountLocked()
 		pm.slots[slotIdx] = sess
+		currHealthy := pm.healthyCountLocked()
 		pm.mu.Unlock()
+
+		pm.downWarned.Store(false)
+		pm.dialFailuresInWindow.Store(0)
+		pm.logSlotConnected(prevHealthy, currHealthy)
 
 		// Serve inbound streams on this slot until the session dies or ctx cancels.
 		if pm.serveFn != nil {
@@ -220,9 +359,11 @@ func (pm *PoolManager) superviseSlot(ctx context.Context, slotIdx int) {
 		}
 
 		pm.mu.Lock()
+		prevHealthy = pm.healthyCountLocked()
 		if pm.slots[slotIdx] == sess {
 			pm.slots[slotIdx] = nil
 		}
+		currHealthy = pm.healthyCountLocked()
 		pm.mu.Unlock()
 		_ = sess.Close()
 
@@ -230,10 +371,12 @@ func (pm *PoolManager) superviseSlot(ctx context.Context, slotIdx int) {
 			return
 		}
 
+		pm.logSlotDisconnected(slotIdx, prevHealthy, currHealthy)
+
 		uptime := time.Since(connectedAt)
 		attempt = NextBackoffAttempt(attempt, uptime, pm.backoff.HealthyReset)
 		delay := ComputeBackoff(attempt, pm.backoff, nil)
-		pm.logger.Warn("exit pool slot disconnected; scheduling reconnect",
+		pm.logger.Debug("exit pool slot disconnected; scheduling reconnect",
 			"slot", slotIdx, "uptime", uptime.Round(time.Millisecond), "next_attempt", attempt, "backoff", delay)
 
 		timer := time.NewTimer(delay)
@@ -277,12 +420,7 @@ func (pm *PoolManager) SlotSession(idx int) mux.MuxSession {
 // Stats returns a live snapshot of pool health, total slots, reconnect count, and last error.
 func (pm *PoolManager) Stats() PoolManagerStats {
 	pm.mu.RLock()
-	healthy := 0
-	for _, s := range pm.slots {
-		if s != nil && !s.IsClosed() {
-			healthy++
-		}
-	}
+	healthy := pm.healthyCountLocked()
 	lastErr := pm.lastError
 	pm.mu.RUnlock()
 

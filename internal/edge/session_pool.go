@@ -46,16 +46,33 @@ func (p *SessionPool) SetOnReady(fn func()) {
 	p.mu.Unlock()
 }
 
+func (p *SessionPool) liveCountLocked() int {
+	count := 0
+	for _, ps := range p.sessions {
+		if ps.Session != nil && !ps.Session.IsClosed() {
+			count++
+		}
+	}
+	return count
+}
+
 // Add registers a new PooledSession, signals NotifyReady(), and invokes any registered onReady callback.
 func (p *SessionPool) Add(ps *PooledSession) {
+	_, _ = p.AddSession(ps)
+}
+
+// AddSession registers a new PooledSession and returns the healthy session count before and after adding.
+func (p *SessionPool) AddSession(ps *PooledSession) (prevCount, newCount int) {
 	if ps == nil {
-		return
+		return p.Count(), p.Count()
 	}
 	if ps.CreatedAt.IsZero() {
 		ps.CreatedAt = time.Now()
 	}
 	p.mu.Lock()
+	prevCount = p.liveCountLocked()
 	p.sessions[ps.ID] = ps
+	newCount = p.liveCountLocked()
 	onReady := p.onReady
 	p.mu.Unlock()
 
@@ -66,13 +83,22 @@ func (p *SessionPool) Add(ps *PooledSession) {
 	if onReady != nil {
 		onReady()
 	}
+	return prevCount, newCount
 }
 
 // Remove unregisters a session by ID.
 func (p *SessionPool) Remove(id string) {
+	_, _ = p.RemoveSession(id)
+}
+
+// RemoveSession unregisters a session by ID and returns the healthy session count before and after removal.
+func (p *SessionPool) RemoveSession(id string) (prevCount, newCount int) {
 	p.mu.Lock()
+	prevCount = p.liveCountLocked()
 	delete(p.sessions, id)
+	newCount = p.liveCountLocked()
 	p.mu.Unlock()
+	return prevCount, newCount
 }
 
 // MarkAllDraining marks every currently registered session as draining so no new streams are routed to them.
@@ -144,13 +170,7 @@ func (p *SessionPool) EvictClosed() int {
 func (p *SessionPool) Count() int {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	count := 0
-	for _, ps := range p.sessions {
-		if ps.Session != nil && !ps.Session.IsClosed() {
-			count++
-		}
-	}
-	return count
+	return p.liveCountLocked()
 }
 
 // List returns a snapshot of all registered sessions.

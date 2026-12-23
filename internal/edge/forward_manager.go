@@ -18,12 +18,77 @@ import (
 	"github.com/sahmadiut/gotunnel/internal/transport"
 )
 
+const defaultDropSummaryInterval = 15 * time.Second
+
 // RuleMetrics tracks atomic forwarding telemetry for a rule or port.
 type RuleMetrics struct {
 	ActiveStreams    atomic.Int64
 	TotalConnections atomic.Uint64
 	TxBytes          atomic.Int64
 	RxBytes          atomic.Int64
+}
+
+// DropSummaryReporter periodically emits a single rate-limited WARN summary whenever
+// inbound connections were dropped (timed out or queue full) during the interval.
+// When zero connections were dropped, nothing is logged.
+type DropSummaryReporter struct {
+	gq           *GraceQueue
+	logger       *slog.Logger
+	interval     time.Duration
+	lastTimedOut uint64
+	lastDropped  uint64
+}
+
+// NewDropSummaryReporter creates a reporter for gq emitting at most one WARN per interval.
+func NewDropSummaryReporter(gq *GraceQueue, logger *slog.Logger, interval time.Duration) *DropSummaryReporter {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if interval <= 0 {
+		interval = defaultDropSummaryInterval
+	}
+	return &DropSummaryReporter{
+		gq:       gq,
+		logger:   logger,
+		interval: interval,
+	}
+}
+
+// ReportOnce checks delta drops since the previous call and logs a single WARN if > 0.
+func (r *DropSummaryReporter) ReportOnce() bool {
+	curTimedOut := r.gq.TimedOutTotal.Load()
+	curDropped := r.gq.DroppedTotal.Load()
+
+	deltaTimedOut := curTimedOut - r.lastTimedOut
+	deltaDropped := curDropped - r.lastDropped
+	r.lastTimedOut = curTimedOut
+	r.lastDropped = curDropped
+
+	total := deltaTimedOut + deltaDropped
+	if total == 0 {
+		return false
+	}
+	r.logger.Warn("dropped inbound connections while waiting for Exit",
+		"dropped_total", total,
+		"timed_out", deltaTimedOut,
+		"queue_full", deltaDropped,
+		"interval", r.interval.String(),
+	)
+	return true
+}
+
+// Run ticks every interval until ctx cancels.
+func (r *DropSummaryReporter) Run(ctx context.Context) {
+	ticker := time.NewTicker(r.interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			r.ReportOnce()
+		}
+	}
 }
 
 type boundListener struct {
@@ -35,20 +100,23 @@ type boundListener struct {
 // ForwardManager binds TCP listeners for all active ports across resolved forwarding rules
 // and relays accepted client connections over pooled mux streams to Exit.
 type ForwardManager struct {
-	cfg        *config.EdgeConfig
-	rules      []config.ResolvedForwardRule
-	pool       *SessionPool
-	graceQueue *GraceQueue
-	logger     *slog.Logger
+	cfg                 *config.EdgeConfig
+	rules               []config.ResolvedForwardRule
+	pool                *SessionPool
+	graceQueue          *GraceQueue
+	dropSummaryInterval time.Duration
+	logger              *slog.Logger
 
-	mu           sync.Mutex
-	listeners    []boundListener
-	ruleMetrics  map[uint16]*RuleMetrics
-	portMetrics  map[uint16]*RuleMetrics
-	closed       bool
-	streamCancel context.CancelFunc
-	acceptWg     sync.WaitGroup
-	activeWg     sync.WaitGroup
+	mu             sync.Mutex
+	listeners      []boundListener
+	ruleMetrics    map[uint16]*RuleMetrics
+	portMetrics    map[uint16]*RuleMetrics
+	closed         bool
+	streamCancel   context.CancelFunc
+	reporterCancel context.CancelFunc
+	acceptWg       sync.WaitGroup
+	activeWg       sync.WaitGroup
+	reporterWg     sync.WaitGroup
 }
 
 // NewForwardManager constructs a ForwardManager for the validated rules.
@@ -66,13 +134,14 @@ func NewForwardManager(cfg *config.EdgeConfig, rules []config.ResolvedForwardRul
 	}
 	gq := NewGraceQueue(cfg.Resilience.GraceQueueSize, cfg.Resilience.GracePeriod.Std())
 	return &ForwardManager{
-		cfg:         cfg,
-		rules:       rules,
-		pool:        pool,
-		graceQueue:  gq,
-		logger:      logger,
-		ruleMetrics: rm,
-		portMetrics: pm,
+		cfg:                 cfg,
+		rules:               rules,
+		pool:                pool,
+		graceQueue:          gq,
+		dropSummaryInterval: defaultDropSummaryInterval,
+		logger:              logger,
+		ruleMetrics:         rm,
+		portMetrics:         pm,
 	}
 }
 
@@ -81,7 +150,8 @@ func (fm *ForwardManager) GraceQueue() *GraceQueue {
 	return fm.graceQueue
 }
 
-// Start binds all active rule listeners and starts accepting client traffic.
+// Start binds all active rule listeners, starts accepting client traffic,
+// and launches the periodic drop summary reporter.
 func (fm *ForwardManager) Start(ctx context.Context) error {
 	lc := transport.NewListenConfig(transport.SocketOptions{
 		TCPUserTimeout:    fm.cfg.Resilience.TCPUserTimeout.Std(),
@@ -91,9 +161,11 @@ func (fm *ForwardManager) Start(ctx context.Context) error {
 	})
 
 	streamCtx, streamCancel := context.WithCancel(context.Background())
+	reporterCtx, reporterCancel := context.WithCancel(context.Background())
 
 	fm.mu.Lock()
 	fm.streamCancel = streamCancel
+	fm.reporterCancel = reporterCancel
 	for _, rule := range fm.rules {
 		for _, port := range rule.ActivePorts {
 			addr := net.JoinHostPort(rule.ListenIP, strconv.Itoa(int(port)))
@@ -105,8 +177,10 @@ func (fm *ForwardManager) Start(ctx context.Context) error {
 				}
 				fm.listeners = nil
 				fm.streamCancel = nil
+				fm.reporterCancel = nil
 				fm.mu.Unlock()
 				streamCancel()
+				reporterCancel()
 				return fmt.Errorf("bind forward rule %q on %s: %w", rule.Name, addr, err)
 			}
 			fm.listeners = append(fm.listeners, boundListener{
@@ -126,6 +200,14 @@ func (fm *ForwardManager) Start(ctx context.Context) error {
 			fm.acceptLoop(ctx, streamCtx, bl)
 		}(b)
 	}
+
+	reporter := NewDropSummaryReporter(fm.graceQueue, fm.logger, fm.dropSummaryInterval)
+	fm.reporterWg.Add(1)
+	go func() {
+		defer fm.reporterWg.Done()
+		reporter.Run(reporterCtx)
+	}()
+
 	return nil
 }
 
@@ -167,17 +249,24 @@ func (fm *ForwardManager) WaitDrain(timeout time.Duration) bool {
 	}
 }
 
-// Close stops accepting new connections, cancels any remaining active streams, and waits for all goroutines.
+// Close stops accepting new connections, stops the drop reporter, cancels any remaining active streams,
+// and waits for all goroutines.
 func (fm *ForwardManager) Close() {
 	fm.StopAccepting()
 	fm.mu.Lock()
-	cancel := fm.streamCancel
+	streamCancel := fm.streamCancel
+	reporterCancel := fm.reporterCancel
 	fm.streamCancel = nil
+	fm.reporterCancel = nil
 	fm.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	if reporterCancel != nil {
+		reporterCancel()
+	}
+	if streamCancel != nil {
+		streamCancel()
 	}
 	fm.activeWg.Wait()
+	fm.reporterWg.Wait()
 }
 
 // RuleStats returns the atomic metrics struct for a rule ID (or nil if unknown).
@@ -246,7 +335,7 @@ func (fm *ForwardManager) acceptLoop(acceptCtx context.Context, streamCtx contex
 			if acceptCtx.Err() != nil || fm.isClosed() {
 				return
 			}
-			fm.logger.Warn("forward listener accept error", logging.Rule(bl.rule.Name), logging.Port(bl.port), "err", err)
+			fm.logger.Debug("forward listener accept error", logging.Rule(bl.rule.Name), logging.Port(bl.port), "err", err)
 			continue
 		}
 
@@ -269,7 +358,7 @@ func (fm *ForwardManager) handleUserConn(ctx context.Context, rule config.Resolv
 
 	ps, err := fm.graceQueue.WaitForSession(ctx, userConn, fm.pool.AcquireLeastLoaded)
 	if err != nil {
-		fm.logger.Warn("no healthy tunnel session for inbound connection", logging.Rule(rule.Name), logging.Port(listenPort), "err", err)
+		fm.logger.Debug("no healthy tunnel session for inbound connection", logging.Rule(rule.Name), logging.Port(listenPort), "err", err)
 		return
 	}
 
@@ -278,7 +367,7 @@ func (fm *ForwardManager) handleUserConn(ctx context.Context, rule config.Resolv
 		if ps.Session.IsClosed() {
 			fm.pool.Remove(ps.ID)
 		}
-		fm.logger.Warn("open mux stream failed", logging.Rule(rule.Name), logging.Port(listenPort), "err", err)
+		fm.logger.Debug("open mux stream failed", logging.Rule(rule.Name), logging.Port(listenPort), "err", err)
 		return
 	}
 	defer func() { _ = stream.Close() }()
@@ -294,13 +383,13 @@ func (fm *ForwardManager) handleUserConn(ctx context.Context, rule config.Resolv
 		Flags:      flags,
 	}
 	if err := protocol.WriteStreamHeader(stream, hdr); err != nil {
-		fm.logger.Warn("write stream header failed", logging.Rule(rule.Name), logging.Port(listenPort), "err", err)
+		fm.logger.Debug("write stream header failed", logging.Rule(rule.Name), logging.Port(listenPort), "err", err)
 		return
 	}
 
 	if rule.ProxyProtocol {
 		if err := transport.WriteProxyProtocolV2(stream, userConn.RemoteAddr(), userConn.LocalAddr()); err != nil {
-			fm.logger.Warn("write PROXY protocol v2 header failed", logging.Rule(rule.Name), logging.Port(listenPort), "err", err)
+			fm.logger.Debug("write PROXY protocol v2 header failed", logging.Rule(rule.Name), logging.Port(listenPort), "err", err)
 			return
 		}
 	}

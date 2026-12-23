@@ -151,9 +151,9 @@ func TestE2E_SinglePortAnd100PortRange(t *testing.T) {
 	// and sampled ports of shifted 10-port range.
 	singleBackend := startEchoBackend(t, "127.0.0.1:0")
 	singleListenPort := findFreeContiguousPorts(t, "127.0.0.1", 41000, 1)
-	range100Base := findFreeContiguousPorts(t, "127.0.0.1", 41100, 100)
-	shiftedListenBase := findFreeContiguousPorts(t, "127.0.0.1", 41300, 10)
-	shiftedTargetBase := findFreeContiguousPorts(t, "127.0.0.1", 41350, 10)
+	range100Base := findFreeContiguousPorts(t, "127.0.0.1", singleListenPort+20, 100)
+	shiftedListenBase := findFreeContiguousPorts(t, "127.0.0.1", range100Base+120, 10)
+	shiftedTargetBase := findFreeContiguousPorts(t, "127.0.0.1", shiftedListenBase+30, 10)
 
 	rangeSamples := []uint16{0, 1, 25, 49, 50, 75, 99}
 	for _, off := range rangeSamples {
