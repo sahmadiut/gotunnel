@@ -1,0 +1,21 @@
+# Binaries
+/gotunnel
+dist/
+bin/
+
+# Coverage & test artifacts
+*.out
+coverage.html
+
+# IDE & OS files
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+
+# Local YAML secrets (keep example configs)
+edge.yaml
+exit.yaml
+*.secret.yaml
+!configs/*.example.yaml
