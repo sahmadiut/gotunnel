@@ -11,6 +11,9 @@ import (
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
+// RunSeparator is emitted at process startup and shutdown to visually separate runs in log output.
+const RunSeparator = "========================================="
+
 // Config configures structured logging with optional file rotation.
 type Config struct {
 	Level      string

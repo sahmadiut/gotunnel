@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sahmadiut/gotunnel/internal/config"
 	"github.com/sahmadiut/gotunnel/internal/mux"
 )
 
@@ -147,5 +148,50 @@ func TestExitPoolDialFailureSpamSuppression(t *testing.T) {
 	}
 	if debugCount < 4 {
 		t.Fatalf("expected repeated backoff retries to be logged at DEBUG, got %d", debugCount)
+	}
+}
+
+func TestExitStartupAndShutdownSeparators(t *testing.T) {
+	h := &exitCaptureHandler{}
+	logger := slog.New(h)
+
+	cfg := &config.ExitConfig{
+		Mode: config.ModeExit,
+		Server: config.ExitServerConfig{
+			Addr: "127.0.0.1:2087",
+		},
+		TLS: config.ExitTLSConfig{
+			Engine:      config.TLSEngineUTLS,
+			Fingerprint: "chrome",
+			InnerSNI:    "tunnel.internal",
+			OuterSNI:    "www.cloudflare.com",
+		},
+		Auth: config.ExitAuthConfig{Secret: "test-secret-0123456789abcdef"},
+		Pool: config.ExitPoolConfig{Size: 2, Mux: config.MuxSmux},
+	}
+	cfg.ApplyDefaults()
+
+	cli, err := NewClient(cfg, logger)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	cli.logStartupSummary()
+	cli.Shutdown()
+
+	recs := h.snapshot()
+	if len(recs) < 4 {
+		t.Fatalf("expected at least 4 log records, got %d", len(recs))
+	}
+	if recs[0].Msg != "=========================================" {
+		t.Errorf("first startup log = %q, want separator", recs[0].Msg)
+	}
+	if recs[1].Msg != "GoTunnel Exit started" {
+		t.Errorf("second startup log = %q, want 'GoTunnel Exit started'", recs[1].Msg)
+	}
+	if recs[len(recs)-2].Msg != "GoTunnel Exit stopped" {
+		t.Errorf("penultimate shutdown log = %q, want 'GoTunnel Exit stopped'", recs[len(recs)-2].Msg)
+	}
+	if recs[len(recs)-1].Msg != "=========================================" {
+		t.Errorf("last shutdown log = %q, want separator", recs[len(recs)-1].Msg)
 	}
 }

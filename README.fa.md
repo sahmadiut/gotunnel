@@ -34,12 +34,20 @@ curl -fsSL https://raw.githubusercontent.com/sahmadiut/gotunnel/main/install.sh 
 
 ### ۱. مقداردهی اولیه Edge
 
-این دستور کلیدهای ECH، گواهی TLS داخلی خودامضا (`inner.crt` و `inner.key`)، فایل `edge.yaml` و توکن اتصال (`GTK1.`) را تولید می‌کند:
+این دستور کلیدهای ECH، گواهی TLS داخلی خودامضا (`inner.crt` و `inner.key`)، فایل `/etc/gotunnel/edge.yaml` و توکن اتصال (`GTK1.`) را تولید می‌کند. تمام پرچم‌های `--public-host`، `--outer-sni`، `--decoy-tls`، `--out` و `--forward` اختیاری هستند و با مقادیر پیش‌فرض هوشمند کار می‌کنند:
 
 ```bash
-gotunnel init edge \
+# راه‌اندازی سریع و حداقلی: تشخیص خودکار IP عمومی، استفاده از www.cloudflare.com،
+# ذخیره در /etc/gotunnel/edge.yaml و افزودن قانون پیش‌فرض 0.0.0.0:443 -> 127.0.0.1:443
+sudo gotunnel init edge --tunnel-port 2087
+```
+
+یا در صورت نیاز می‌توانید میزبان، سرور استتاری و قوانین فوروارد را به‌صورت دستی تعیین کنید:
+
+```bash
+sudo gotunnel init edge \
   --public-host edge.example.com \
-  --tunnel-port 443 \
+  --tunnel-port 2087 \
   --decoy-tls www.cloudflare.com:443 \
   --outer-sni www.cloudflare.com \
   --inner-sni tunnel.internal \
@@ -99,14 +107,15 @@ gotunnel status -s /run/gotunnel/edge.sock --json
 
 | پرچم CLI | کلید YAML | توضیح |
 | :--- | :--- | :--- |
-| `--public-host` | `listen.public_host` | آدرس IP عمومی یا دامنه سرور Edge. این مقدار در توکن `GTK1.` قرار می‌گیرد تا Exit مقصد اتصال را بداند. |
-| `--tunnel-port` | `listen.tunnel_addr` | پورت عمومی TCP که Edge روی آن منتظر اتصال‌های Exit می‌ماند (پیش‌فرض `443` روی `[::]:<port>`). |
-| `--outer-sni` | `tls.outer_sni` | نام دامنه بیرونی (SNI آشکار) در بسته ECH outer ClientHello که روی شبکه دیده می‌شود (مثلاً `www.cloudflare.com` یا دامنه استتاری شما). در صورت تنظیم نشدن، برابر `--public-host` قرار می‌گیرد. |
-| `--inner-sni` | `tls.inner_sni` | نام دامنه درونی و رمزنگاری‌شده در ECH inner ClientHello (پیش‌فرض `tunnel.internal`). این مقدار برای ناظران میانی قابل مشاهده نیست و با گواهی داخلی Edge تطبیق داده می‌شود. |
-| `--decoy-tls` | `decoy.tls_addr` | **استتار مرحله اول (لایه ۴)** با قالب `host:port`. پروب‌های غیر-TLS یا فاقد ECH به‌طور مستقیم در لایه TCP به این سرور TLS منتقل می‌شوند. اگر وب‌سرور محلی ندارید، می‌توانید آن را به یک میزبان واقعی HTTPS هماهنگ با `outer_sni` (مانند `www.cloudflare.com:443`) هدایت کنید. |
-| `--decoy-http` | `decoy.http_upstream` | **استتار مرحله دوم (لایه ۷)** با قالب `http://host:port`. اتصال‌هایی که رمزگشایی ECH، بررسی `inner_sni` یا احراز هویت HMAC آن‌ها ناموفق باشد، بدون برگرداندن خطا به این سرور HTTP هدایت می‌شوند. اگر فقط مرحله اول مدنظر است، این گزینه اختیاری است. |
-| `--forward` | `forwards[]` | قانون فوروارد تک‌پورت (تکرارپذیر): `'name=listen_ip:port->target_host:port'`. |
-| `--forward-range` | `forwards[]` | قانون فوروارد بازه پورت (تکرارپذیر): `'name=listen_ip:start-end->target_host:start-end'`، حالت یک‌به‌یک `'name=listen_ip:start-end->target_host'` یا حالت تجمیع `'name=listen_ip:start-end->target_host:port'`. |
+| `--public-host` | `listen.public_host` | *(اختیاری)* آدرس IP عمومی یا دامنه سرور Edge که در توکن `GTK1.` ثبت می‌شود. در صورت وارد نکردن، IPv4 عمومی سرور به‌طور خودکار تشخیص داده می‌شود (ابتدا از کارت‌های شبکه محلی و سپس از طریق استعلام کوتاه‌مدت HTTPS). |
+| `--tunnel-port` | `listen.tunnel_addr` | *(اختیاری)* پورت عمومی TCP که Edge روی آن منتظر اتصال‌های Exit می‌ماند (پیش‌فرض `443` روی `[::]:<port>`). اگر از قانون فوروارد پیش‌فرض پورت `443` استفاده می‌کنید، پورت دیگری مانند `2087` انتخاب کنید. |
+| `--outer-sni` | `tls.outer_sni` | *(اختیاری)* نام دامنه بیرونی (SNI آشکار) در بسته ECH outer ClientHello که روی شبکه دیده می‌شود (پیش‌فرض `www.cloudflare.com`). |
+| `--inner-sni` | `tls.inner_sni` | *(اختیاری)* نام دامنه درونی و رمزنگاری‌شده در ECH inner ClientHello (پیش‌فرض `tunnel.internal`). این مقدار برای ناظران میانی قابل مشاهده نیست و با گواهی داخلی Edge تطبیق داده می‌شود. |
+| `--decoy-tls` | `decoy.tls_addr` | *(اختیاری)* **استتار مرحله اول (لایه ۴)** با قالب `host:port`. به‌طور پیش‌فرض برابر `<outer-sni>:443` (`www.cloudflare.com:443`) تنظیم می‌شود. پروب‌های غیر-TLS یا فاقد ECH مستقیماً در لایه TCP به این سرور TLS منتقل می‌شوند و نیازی به وب‌سرور محلی نیست. |
+| `--decoy-http` | `decoy.http_upstream` | *(اختیاری)* **استتار مرحله دوم (لایه ۷)** با قالب `http://host:port`. اتصال‌هایی که رمزگشایی ECH، بررسی `inner_sni` یا احراز هویت HMAC آن‌ها ناموفق باشد، بدون برگرداندن خطا به این سرور HTTP هدایت می‌شوند. |
+| `--forward` | `forwards[]` | *(اختیاری)* قانون فوروارد تک‌پورت (تکرارپذیر): `'name=listen_ip:port->target_host:port'`. اگر هیچ‌کدام از `--forward` و `--forward-range` وارد نشود، قانون پیش‌فرض `default-443` (`0.0.0.0:443 -> 127.0.0.1:443`) به‌طور خودکار افزوده می‌شود. |
+| `--forward-range` | `forwards[]` | *(اختیاری)* قانون فوروارد بازه پورت (تکرارپذیر): `'name=listen_ip:start-end->target_host:start-end'`، حالت یک‌به‌یک `'name=listen_ip:start-end->target_host'` یا حالت تجمیع `'name=listen_ip:start-end->target_host:port'`. |
+| `--out` / `-o` | *(مسیر فایل)* | *(اختیاری)* مسیر ذخیره فایل YAML. پیش‌فرض برای `init edge` برابر `/etc/gotunnel/edge.yaml` و برای `init exit` برابر `/etc/gotunnel/exit.yaml` است و پوشه والد به‌صورت خودکار ساخته می‌شود. |
 
 ### الگوهای تعریف قوانین فوروارد (`forwards[]`)
 
@@ -246,13 +255,6 @@ sudo cp deploy/gotunnel-exit.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now gotunnel-exit
 ```
-
-## عیب‌یابی سریع
-
-- **خطای `invalid --forward ... expected format name=listen->target`**: مقدار `--forward` یا `--forward-range` را داخل تک‌کوتیشن (`'...'`) قرار دهید تا `>` توسط شل تفسیر نشود.
-- **خطای `x509: certificate signed by unknown authority` در Exit**: مطمئن شوید زیر بخش `tls:` در `exit.yaml` گزینه `insecure_skip_verify: true` تنظیم شده باشد (در نسخه‌های جدید `gotunnel init exit` این مقدار به‌طور خودکار ثبت می‌شود).
-- **عدم اتصال Exit به Edge**: باز بودن `tunnel_port` در فایروال Edge، یکسان بودن `pool.mux` در هر دو سمت و همگام بودن ساعت سرورها (حداکثر اختلاف مجاز پیش‌فرض ۳۰ ثانیه) را بررسی کنید.
-- **پایش دقیق‌تر خطاها**: مقدار `logging.level` را موقتاً روی `debug` بگذارید و خروجی `gotunnel status -s /run/gotunnel/edge.sock --verbose` را بررسی کنید.
 
 ## ساخت از کد منبع و انتشار نسخه در GitHub
 

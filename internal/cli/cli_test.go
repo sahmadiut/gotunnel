@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -230,5 +231,104 @@ func TestCLI_StatusCommand_CompactVerboseAndJSON(t *testing.T) {
 	}
 	if parsed.Mode != "edge" || parsed.Pool.Healthy != 4 || len(parsed.Rules[0].ActivePorts) != 1 {
 		t.Fatalf("unexpected parsed JSON status: %+v", parsed)
+	}
+}
+
+func TestCLI_InitEdge_MinimalFlagsAndDefaults(t *testing.T) {
+	origDetector := detectPublicIP
+	detectPublicIP = func(_ context.Context) (string, error) {
+		return "203.0.113.42", nil
+	}
+	t.Cleanup(func() { detectPublicIP = origDetector })
+
+	// Confirm default --out paths for init edge and init exit without writing to /etc.
+	if got := newInitEdgeCmd().Flags().Lookup("out").DefValue; got != config.DefaultEdgeConfigPath {
+		t.Errorf("init edge default --out = %q, want %q", got, config.DefaultEdgeConfigPath)
+	}
+	if got := newInitExitCmd().Flags().Lookup("out").DefValue; got != config.DefaultExitConfigPath {
+		t.Errorf("init exit default --out = %q, want %q", got, config.DefaultExitConfigPath)
+	}
+
+	// Nested directory that does not exist yet verifies automatic os.MkdirAll.
+	edgePath := filepath.Join(t.TempDir(), "nested", "gotunnel", "edge.yaml")
+	out, err := runCLI(t, "init", "edge", "--out", edgePath)
+	if err != nil {
+		t.Fatalf("init edge with minimal flags failed: %v", err)
+	}
+
+	if !strings.Contains(out, "Public Host: 203.0.113.42") {
+		t.Errorf("expected resolved Public Host in output, got:\n%s", out)
+	}
+	if !strings.Contains(out, "Warning: --tunnel-port is 443") {
+		t.Errorf("expected port 443 conflict warning when --tunnel-port and --forward are both defaulted, got:\n%s", out)
+	}
+
+	edgeCfg, err := config.LoadEdgeConfig(edgePath)
+	if err != nil {
+		t.Fatalf("LoadEdgeConfig failed: %v", err)
+	}
+	if edgeCfg.Listen.PublicHost != "203.0.113.42" {
+		t.Errorf("public_host = %q, want 203.0.113.42", edgeCfg.Listen.PublicHost)
+	}
+	if edgeCfg.TLS.OuterSNI != config.DefaultOuterSNI {
+		t.Errorf("outer_sni = %q, want %q", edgeCfg.TLS.OuterSNI, config.DefaultOuterSNI)
+	}
+	if edgeCfg.Decoy.TLSAddr != config.DefaultDecoyTLS {
+		t.Errorf("decoy.tls_addr = %q, want %q", edgeCfg.Decoy.TLSAddr, config.DefaultDecoyTLS)
+	}
+	if len(edgeCfg.Forwards) != 1 {
+		t.Fatalf("expected 1 default forward rule, got %d", len(edgeCfg.Forwards))
+	}
+	fwd := edgeCfg.Forwards[0]
+	if fwd.Name != "default-443" || fwd.Listen != "0.0.0.0:443" || fwd.Target != "127.0.0.1:443" {
+		t.Errorf("unexpected default forward rule: %+v", fwd)
+	}
+}
+
+func TestCLI_InitEdge_ExplicitPublicHostOverridesAutoDetect(t *testing.T) {
+	origDetector := detectPublicIP
+	detectorCalled := false
+	detectPublicIP = func(_ context.Context) (string, error) {
+		detectorCalled = true
+		return "198.51.100.1", nil
+	}
+	t.Cleanup(func() { detectPublicIP = origDetector })
+
+	edgePath := filepath.Join(t.TempDir(), "edge.yaml")
+	out, err := runCLI(t,
+		"init", "edge",
+		"--public-host", "edge.custom.example",
+		"--tunnel-port", "2087",
+		"--outer-sni", "cdn.custom.example",
+		"--out", edgePath,
+	)
+	if err != nil {
+		t.Fatalf("init edge with explicit --public-host failed: %v", err)
+	}
+	if detectorCalled {
+		t.Errorf("expected auto-detector not to be called when --public-host is provided")
+	}
+	if !strings.Contains(out, "Public Host: edge.custom.example") {
+		t.Errorf("expected explicit Public Host in output, got:\n%s", out)
+	}
+	if strings.Contains(out, "Warning: --tunnel-port is 443") {
+		t.Errorf("did not expect port 443 warning when --tunnel-port=2087, got:\n%s", out)
+	}
+
+	edgeCfg, err := config.LoadEdgeConfig(edgePath)
+	if err != nil {
+		t.Fatalf("LoadEdgeConfig failed: %v", err)
+	}
+	if edgeCfg.Listen.PublicHost != "edge.custom.example" {
+		t.Errorf("public_host = %q, want edge.custom.example", edgeCfg.Listen.PublicHost)
+	}
+	if edgeCfg.TLS.OuterSNI != "cdn.custom.example" {
+		t.Errorf("outer_sni = %q, want cdn.custom.example", edgeCfg.TLS.OuterSNI)
+	}
+	if edgeCfg.Decoy.TLSAddr != "cdn.custom.example:443" {
+		t.Errorf("decoy.tls_addr = %q, want cdn.custom.example:443", edgeCfg.Decoy.TLSAddr)
+	}
+	if len(edgeCfg.Forwards) != 1 || edgeCfg.Forwards[0].Listen != "0.0.0.0:443" {
+		t.Errorf("expected default-443 forward rule, got %+v", edgeCfg.Forwards)
 	}
 }

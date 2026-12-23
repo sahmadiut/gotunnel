@@ -2,12 +2,16 @@ package cli
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 
 	"github.com/sahmadiut/gotunnel/internal/config"
 	gtcrypto "github.com/sahmadiut/gotunnel/internal/crypto"
 	"github.com/spf13/cobra"
 )
+
+// detectPublicIP is injectable for deterministic unit tests.
+var detectPublicIP config.PublicIPDetector = config.DetectPublicIP
 
 func newInitCmd() *cobra.Command {
 	cmd := &cobra.Command{
@@ -38,21 +42,27 @@ func newInitEdgeCmd() *cobra.Command {
 		Short: "Generate an Edge configuration file, ECH keys, inner TLS cert, and Join Token",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, token, err := config.BuildEdgeConfig(config.EdgeInitOptions{
-				PublicHost:    publicHost,
-				TunnelPort:    tunnelPort,
-				DecoyTLS:      decoyTLS,
-				DecoyHTTP:     decoyHTTP,
-				OuterSNI:      outerSNI,
-				InnerSNI:      innerSNI,
-				Forwards:      forwards,
-				ForwardRanges: forwardRanges,
-				ECHGenerator:  gtcrypto.RealECHGenerator{},
+				PublicHost:       publicHost,
+				TunnelPort:       tunnelPort,
+				DecoyTLS:         decoyTLS,
+				DecoyHTTP:        decoyHTTP,
+				OuterSNI:         outerSNI,
+				InnerSNI:         innerSNI,
+				Forwards:         forwards,
+				ForwardRanges:    forwardRanges,
+				ECHGenerator:     gtcrypto.RealECHGenerator{},
+				PublicIPDetector: detectPublicIP,
 			})
 			if err != nil {
 				return err
 			}
 
 			outDir := filepath.Dir(outPath)
+			if outDir != "" && outDir != "." {
+				if err := os.MkdirAll(outDir, 0o755); err != nil {
+					return fmt.Errorf("create output directory %q: %w", outDir, err)
+				}
+			}
 			certPath := filepath.Join(outDir, "inner.crt")
 			keyPath := filepath.Join(outDir, "inner.key")
 			if err := gtcrypto.GenerateSelfSignedCert(cfg.TLS.InnerSNI, certPath, keyPath); err != nil {
@@ -66,23 +76,26 @@ func newInitEdgeCmd() *cobra.Command {
 			}
 
 			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "Public Host: %s\n", cfg.Listen.PublicHost)
 			fmt.Fprintf(out, "Edge configuration written to %s\n", outPath)
 			fmt.Fprintf(out, "Inner TLS cert/key written to %s and %s\n", certPath, keyPath)
+			if len(forwards) == 0 && len(forwardRanges) == 0 && tunnelPort == 443 {
+				fmt.Fprintf(out, "Warning: --tunnel-port is 443 and the default forward rule also listens on 0.0.0.0:443; use a different --tunnel-port (e.g. --tunnel-port 2087) or custom --forward port.\n")
+			}
 			fmt.Fprintf(out, "Join Token: %s\n", token)
 			return nil
 		},
 	}
 
-	cmd.Flags().StringVar(&publicHost, "public-host", "", "public hostname or IP of the Edge server (required)")
+	cmd.Flags().StringVar(&publicHost, "public-host", "", "public hostname or IP of the Edge server (auto-detected if omitted)")
 	cmd.Flags().Uint16Var(&tunnelPort, "tunnel-port", 443, "Edge tunnel listening port")
-	cmd.Flags().StringVar(&decoyTLS, "decoy-tls", "", "Stage 1 L4 TLS decoy address (host:port)")
+	cmd.Flags().StringVar(&decoyTLS, "decoy-tls", "", "Stage 1 L4 TLS decoy address host:port (defaults to <outer-sni>:443)")
 	cmd.Flags().StringVar(&decoyHTTP, "decoy-http", "", "Stage 2 HTTP reverse-proxy decoy upstream URL")
-	cmd.Flags().StringVar(&outerSNI, "outer-sni", "", "outer ECH SNI (defaults to --public-host)")
+	cmd.Flags().StringVar(&outerSNI, "outer-sni", config.DefaultOuterSNI, "outer ECH SNI")
 	cmd.Flags().StringVar(&innerSNI, "inner-sni", "tunnel.internal", "inner ECH SNI")
-	cmd.Flags().StringArrayVar(&forwards, "forward", nil, "single-port forward rule (repeatable): name=listen->target")
-	cmd.Flags().StringArrayVar(&forwardRanges, "forward-range", nil, "port-range forward rule (repeatable): name=ip:start-end->host:start-end")
-	cmd.Flags().StringVarP(&outPath, "out", "o", "edge.yaml", "output YAML file path")
-	_ = cmd.MarkFlagRequired("public-host")
+	cmd.Flags().StringArrayVar(&forwards, "forward", nil, "single-port forward rule (repeatable): 'name=listen->target'")
+	cmd.Flags().StringArrayVar(&forwardRanges, "forward-range", nil, "port-range forward rule (repeatable): 'name=ip:start-end->host:start-end'")
+	cmd.Flags().StringVarP(&outPath, "out", "o", config.DefaultEdgeConfigPath, "output YAML file path")
 
 	return cmd
 }
@@ -112,6 +125,12 @@ func newInitExitCmd() *cobra.Command {
 				return err
 			}
 
+			outDir := filepath.Dir(outPath)
+			if outDir != "" && outDir != "." {
+				if err := os.MkdirAll(outDir, 0o755); err != nil {
+					return fmt.Errorf("create output directory %q: %w", outDir, err)
+				}
+			}
 			if err := config.WriteYAMLFile(outPath, cfg); err != nil {
 				return err
 			}
@@ -126,7 +145,7 @@ func newInitExitCmd() *cobra.Command {
 	cmd.Flags().StringVar(&fingerprint, "fingerprint", "chrome", "uTLS ClientHello fingerprint (chrome|firefox|safari|randomized)")
 	cmd.Flags().StringVar(&tlsEngine, "tls-engine", config.TLSEngineUTLS, "TLS client engine (utls|stdlib)")
 	cmd.Flags().StringVar(&mux, "mux", config.MuxSmux, "multiplexer engine (smux|h2)")
-	cmd.Flags().StringVarP(&outPath, "out", "o", "exit.yaml", "output YAML file path")
+	cmd.Flags().StringVarP(&outPath, "out", "o", config.DefaultExitConfigPath, "output YAML file path")
 	_ = cmd.MarkFlagRequired("token")
 
 	return cmd

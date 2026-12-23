@@ -34,12 +34,20 @@ curl -fsSL https://raw.githubusercontent.com/sahmadiut/gotunnel/main/install.sh 
 
 ### 1. Initialize Edge
 
-Generates ECH keys, a self-signed inner TLS certificate (`inner.crt` / `inner.key`), `edge.yaml`, and a `GTK1.` Join Token:
+Generates ECH keys, a self-signed inner TLS certificate (`inner.crt` / `inner.key`), `/etc/gotunnel/edge.yaml`, and a `GTK1.` Join Token. All flags (`--public-host`, `--outer-sni`, `--decoy-tls`, `--out`, and `--forward`) are optional with smart defaults—a single minimal command works out of the box:
 
 ```bash
-gotunnel init edge \
+# Minimal setup: auto-detects public IP, uses www.cloudflare.com decoy/SNI,
+# writes /etc/gotunnel/edge.yaml, and adds default forward 0.0.0.0:443 -> 127.0.0.1:443
+sudo gotunnel init edge --tunnel-port 2087
+```
+
+Or customize your host, decoy, and forward rules explicitly:
+
+```bash
+sudo gotunnel init edge \
   --public-host edge.example.com \
-  --tunnel-port 443 \
+  --tunnel-port 2087 \
   --decoy-tls www.cloudflare.com:443 \
   --outer-sni www.cloudflare.com \
   --inner-sni tunnel.internal \
@@ -99,14 +107,15 @@ gotunnel status -s /run/gotunnel/edge.sock --json
 
 | CLI Flag | YAML Key | Description |
 | :--- | :--- | :--- |
-| `--public-host` | `listen.public_host` | Public IP address or domain name of the Edge server. Embedded in the `GTK1.` Join Token so Exit knows where to dial. |
-| `--tunnel-port` | `listen.tunnel_addr` | Public TCP port Edge listens on for Exit tunnel connections (default `443`, listening on `[::]:<port>`). |
-| `--outer-sni` | `tls.outer_sni` | Cleartext SNI visible on the wire in the ECH outer ClientHello (for example, `www.cloudflare.com` or your decoy domain). Defaults to `--public-host`. |
-| `--inner-sni` | `tls.inner_sni` | Encrypted SNI inside the ECH inner ClientHello (default `tunnel.internal`). Hidden from passive observers and matched against Edge's inner TLS certificate. |
-| `--decoy-tls` | `decoy.tls_addr` | **Stage 1 (L4) anti-probing decoy** (`host:port`). Non-TLS or non-ECH probes are spliced raw at TCP layer directly to this upstream TLS server. If you do not run a local web server, you can point this to a real HTTPS host matching `outer_sni` (for example, `www.cloudflare.com:443`). |
-| `--decoy-http` | `decoy.http_upstream` | **Stage 2 (L7) anti-probing decoy** (`http://host:port`). Connections that fail ECH decryption, send a wrong inner SNI, or fail EKM-HMAC auth are silently replayed to this HTTP upstream instead of closing with an error. Optional if only Stage 1 is needed. |
-| `--forward` | `forwards[]` | Repeatable single-port forward rule: `'name=listen_ip:port->target_host:port'`. |
-| `--forward-range` | `forwards[]` | Repeatable port-range forward rule: `'name=listen_ip:start-end->target_host:start-end'`, `'name=listen_ip:start-end->target_host'` (1:1), or `'name=listen_ip:start-end->target_host:port'` (fan-in). |
+| `--public-host` | `listen.public_host` | *(Optional)* Public IP address or domain name of the Edge server embedded in the `GTK1.` Join Token. If omitted, GoTunnel auto-detects the server's public IPv4 address (local interfaces first, then short-timeout HTTPS fallback). |
+| `--tunnel-port` | `listen.tunnel_addr` | *(Optional)* Public TCP port Edge listens on for Exit tunnel connections (default `443`, listening on `[::]:<port>`). Use a port like `2087` if you keep the default port-`443` forward rule. |
+| `--outer-sni` | `tls.outer_sni` | *(Optional)* Cleartext SNI visible on the wire in the ECH outer ClientHello (default `www.cloudflare.com`). |
+| `--inner-sni` | `tls.inner_sni` | *(Optional)* Encrypted SNI inside the ECH inner ClientHello (default `tunnel.internal`). Hidden from passive observers and matched against Edge's inner TLS certificate. |
+| `--decoy-tls` | `decoy.tls_addr` | *(Optional)* **Stage 1 (L4) anti-probing decoy** (`host:port`). Defaults to `<outer-sni>:443` (`www.cloudflare.com:443`). Non-TLS or non-ECH probes are spliced raw at TCP layer directly to this upstream TLS server; no local web server is required. |
+| `--decoy-http` | `decoy.http_upstream` | *(Optional)* **Stage 2 (L7) anti-probing decoy** (`http://host:port`). Connections that fail ECH decryption, send a wrong inner SNI, or fail EKM-HMAC auth are silently replayed to this HTTP upstream instead of closing with an error. |
+| `--forward` | `forwards[]` | *(Optional)* Repeatable single-port forward rule: `'name=listen_ip:port->target_host:port'`. If neither `--forward` nor `--forward-range` is passed, GoTunnel adds a default rule `default-443` (`0.0.0.0:443 -> 127.0.0.1:443`). |
+| `--forward-range` | `forwards[]` | *(Optional)* Repeatable port-range forward rule: `'name=listen_ip:start-end->target_host:start-end'`, `'name=listen_ip:start-end->target_host'` (1:1), or `'name=listen_ip:start-end->target_host:port'` (fan-in). |
+| `--out` / `-o` | *(file path)* | *(Optional)* Output YAML path. Defaults to `/etc/gotunnel/edge.yaml` for `init edge` and `/etc/gotunnel/exit.yaml` for `init exit` (parent directories are created automatically). |
 
 ### Forward Rule Options (`forwards[]`)
 

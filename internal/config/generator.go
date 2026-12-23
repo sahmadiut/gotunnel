@@ -1,6 +1,7 @@
 package config
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
@@ -52,15 +53,16 @@ func GenerateSecret() (string, error) {
 
 // EdgeInitOptions holds CLI options for generating an initial EdgeConfig and Join Token.
 type EdgeInitOptions struct {
-	PublicHost    string
-	TunnelPort    uint16
-	DecoyTLS      string
-	DecoyHTTP     string
-	OuterSNI      string
-	InnerSNI      string
-	Forwards      []string
-	ForwardRanges []string
-	ECHGenerator  ECHKeyGenerator
+	PublicHost       string
+	TunnelPort       uint16
+	DecoyTLS         string
+	DecoyHTTP        string
+	OuterSNI         string
+	InnerSNI         string
+	Forwards         []string
+	ForwardRanges    []string
+	ECHGenerator     ECHKeyGenerator
+	PublicIPDetector PublicIPDetector
 }
 
 // ExitInitOptions holds CLI options for generating an initial ExitConfig from a Join Token.
@@ -76,7 +78,18 @@ type ExitInitOptions struct {
 func BuildEdgeConfig(opts EdgeInitOptions) (*EdgeConfig, string, error) {
 	publicHost := strings.TrimSpace(opts.PublicHost)
 	if publicHost == "" {
-		return nil, "", fmt.Errorf("public host must not be empty")
+		detector := opts.PublicIPDetector
+		if detector == nil {
+			detector = DetectPublicIP
+		}
+		detected, err := detector(context.Background())
+		if err != nil {
+			return nil, "", err
+		}
+		publicHost = strings.TrimSpace(detected)
+		if publicHost == "" {
+			return nil, "", fmt.Errorf("unable to auto-detect public IP; specify --public-host explicitly")
+		}
 	}
 	tunnelPort := opts.TunnelPort
 	if tunnelPort == 0 {
@@ -85,7 +98,11 @@ func BuildEdgeConfig(opts EdgeInitOptions) (*EdgeConfig, string, error) {
 
 	outerSNI := strings.TrimSpace(opts.OuterSNI)
 	if outerSNI == "" {
-		outerSNI = publicHost
+		outerSNI = DefaultOuterSNI
+	}
+	decoyTLS := strings.TrimSpace(opts.DecoyTLS)
+	if decoyTLS == "" {
+		decoyTLS = net.JoinHostPort(outerSNI, "443")
 	}
 	innerSNI := strings.TrimSpace(opts.InnerSNI)
 	if innerSNI == "" {
@@ -121,6 +138,13 @@ func BuildEdgeConfig(opts EdgeInitOptions) (*EdgeConfig, string, error) {
 		}
 		forwards = append(forwards, rule)
 	}
+	if len(forwards) == 0 {
+		forwards = append(forwards, ForwardRuleConfig{
+			Name:   "default-443",
+			Listen: "0.0.0.0:443",
+			Target: "127.0.0.1:443",
+		})
+	}
 
 	cfg := &EdgeConfig{
 		Mode: ModeEdge,
@@ -140,7 +164,7 @@ func BuildEdgeConfig(opts EdgeInitOptions) (*EdgeConfig, string, error) {
 			Secret: secret,
 		},
 		Decoy: DecoyConfig{
-			TLSAddr:      strings.TrimSpace(opts.DecoyTLS),
+			TLSAddr:      decoyTLS,
 			HTTPUpstream: strings.TrimSpace(opts.DecoyHTTP),
 		},
 		Forwards: forwards,

@@ -12,6 +12,7 @@ import (
 
 	"github.com/sahmadiut/gotunnel/internal/admin"
 	"github.com/sahmadiut/gotunnel/internal/config"
+	"github.com/sahmadiut/gotunnel/internal/logging"
 	"github.com/sahmadiut/gotunnel/internal/protocol"
 )
 
@@ -149,6 +150,7 @@ func formatRuleSummary(r config.ResolvedForwardRule) string {
 }
 
 func (s *Server) logStartupSummary(boundTunnelAddr string) {
+	s.logger.Info(logging.RunSeparator)
 	s.logger.Info("GoTunnel Edge started",
 		"version", s.version,
 		"commit", s.commit,
@@ -234,5 +236,7 @@ func (s *Server) Shutdown() {
 		if s.adminSrv != nil {
 			_ = s.adminSrv.Close()
 		}
+		s.logger.Info("GoTunnel Edge stopped")
+		s.logger.Info(logging.RunSeparator)
 	})
 }

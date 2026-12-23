@@ -11,6 +11,7 @@ import (
 	"github.com/sahmadiut/gotunnel/internal/admin"
 	"github.com/sahmadiut/gotunnel/internal/config"
 	gtcrypto "github.com/sahmadiut/gotunnel/internal/crypto"
+	"github.com/sahmadiut/gotunnel/internal/logging"
 	"github.com/sahmadiut/gotunnel/internal/mux"
 	"github.com/sahmadiut/gotunnel/internal/protocol"
 )
@@ -149,6 +150,7 @@ func (c *Client) Status(verbose bool) admin.StatusResponse {
 }
 
 func (c *Client) logStartupSummary() {
+	c.logger.Info(logging.RunSeparator)
 	c.logger.Info("GoTunnel Exit started",
 		"version", c.version,
 		"commit", c.commit,
@@ -245,6 +247,8 @@ func (c *Client) Shutdown() {
 		if c.adminSrv != nil {
 			_ = c.adminSrv.Close()
 		}
+		c.logger.Info("GoTunnel Exit stopped")
+		c.logger.Info(logging.RunSeparator)
 	})
 }
 

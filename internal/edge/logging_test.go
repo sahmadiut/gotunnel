@@ -2,6 +2,7 @@ package edge
 
 import (
 	"context"
+	"crypto/tls"
 	"log/slog"
 	"sync"
 	"testing"
@@ -159,5 +160,51 @@ func TestFormatRuleSummary(t *testing.T) {
 	}
 	if got := formatRuleSummary(rangeRule); got != "listening forward rule: apps (0.0.0.0:20000-20099 -> 127.0.0.1:20000-20099, 100 ports)" {
 		t.Fatalf("unexpected range rule summary: %q", got)
+	}
+}
+
+func TestEdgeStartupAndShutdownSeparators(t *testing.T) {
+	h := &captureHandler{}
+	logger := slog.New(h)
+
+	cfg := &config.EdgeConfig{
+		Mode: config.ModeEdge,
+		Listen: config.EdgeListenConfig{
+			TunnelAddr: "127.0.0.1:0",
+			PublicHost: "127.0.0.1",
+		},
+		TLS: config.EdgeTLSConfig{
+			CertFile: "in-memory",
+			KeyFile:  "in-memory",
+			InnerSNI: "tunnel.internal",
+			OuterSNI: "www.cloudflare.com",
+		},
+		Auth: config.EdgeAuthConfig{Secret: "test-secret-0123456789abcdef"},
+		Pool: config.EdgePoolConfig{Mux: config.MuxSmux},
+	}
+	cfg.ApplyDefaults()
+
+	srv, err := NewServer(cfg, &tls.Config{MinVersion: tls.VersionTLS13}, logger)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srv.logStartupSummary("127.0.0.1:2087")
+	srv.Shutdown()
+
+	recs := h.snapshot()
+	if len(recs) < 4 {
+		t.Fatalf("expected at least 4 log records, got %d", len(recs))
+	}
+	if recs[0].Msg != "=========================================" {
+		t.Errorf("first startup log = %q, want separator", recs[0].Msg)
+	}
+	if recs[1].Msg != "GoTunnel Edge started" {
+		t.Errorf("second startup log = %q, want 'GoTunnel Edge started'", recs[1].Msg)
+	}
+	if recs[len(recs)-2].Msg != "GoTunnel Edge stopped" {
+		t.Errorf("penultimate shutdown log = %q, want 'GoTunnel Edge stopped'", recs[len(recs)-2].Msg)
+	}
+	if recs[len(recs)-1].Msg != "=========================================" {
+		t.Errorf("last shutdown log = %q, want separator", recs[len(recs)-1].Msg)
 	}
 }
