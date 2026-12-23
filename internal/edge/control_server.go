@@ -3,6 +3,7 @@ package edge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,8 @@ type ControlServer struct {
 	lastStats   protocol.PoolStatsPayload
 	lastSyncAck protocol.PortSyncAckPayload
 	onDrain     func(protocol.DrainPayload)
+	activeWrite func(byte, any) error
+	activeSeq   uint64
 }
 
 // NewControlServer creates a ControlServer initialized with the resolved forwarding rules.
@@ -58,6 +61,17 @@ func (c *ControlServer) SetOnDrain(fn func(protocol.DrainPayload)) {
 	c.mu.Unlock()
 }
 
+// SendDrain transmits a MsgDrain control frame over the currently active control stream.
+func (c *ControlServer) SendDrain(payload protocol.DrainPayload) error {
+	c.mu.RLock()
+	wf := c.activeWrite
+	c.mu.RUnlock()
+	if wf == nil {
+		return errors.New("no active control stream")
+	}
+	return wf(protocol.MsgDrain, payload)
+}
+
 // LastPoolStats returns the most recent PoolStatsPayload reported by Exit.
 func (c *ControlServer) LastPoolStats() protocol.PoolStatsPayload {
 	c.mu.RLock()
@@ -88,6 +102,19 @@ func (c *ControlServer) ServeStream(ctx context.Context, stream mux.MuxStream) {
 		defer writeMu.Unlock()
 		return protocol.WriteControlFrame(stream, msgType, payload)
 	}
+
+	c.mu.Lock()
+	c.activeSeq++
+	mySeq := c.activeSeq
+	c.activeWrite = writeFrame
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		if c.activeSeq == mySeq {
+			c.activeWrite = nil
+		}
+		c.mu.Unlock()
+	}()
 
 	// Push PortSync immediately on control stream attach.
 	if err := writeFrame(protocol.MsgPortSync, protocol.PortSyncPayload{

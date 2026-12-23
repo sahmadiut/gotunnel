@@ -2,12 +2,14 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/sahmadiut/gotunnel/internal/admin"
 	"github.com/sahmadiut/gotunnel/internal/config"
 )
 
@@ -129,16 +131,81 @@ func TestCLI_Version(t *testing.T) {
 	}
 }
 
-func TestCLI_RunRequiresConfigAndStatusStub(t *testing.T) {
+func TestCLI_RunRequiresConfig(t *testing.T) {
 	for _, sub := range []string{"run", "edge", "exit"} {
 		_, err := runCLI(t, sub)
 		if err == nil || !strings.Contains(err.Error(), "--config") {
 			t.Errorf("subcommand %q expected '--config' required error, got: %v", sub, err)
 		}
 	}
+}
 
-	_, err := runCLI(t, "status")
-	if err == nil || !strings.Contains(err.Error(), "not yet implemented") {
-		t.Errorf("status expected 'not yet implemented' error, got: %v", err)
+func TestCLI_StatusCommand_CompactVerboseAndJSON(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "edge.sock")
+	srv := admin.NewServer(sockPath, func(verbose bool) admin.StatusResponse {
+		r := admin.RuleStatus{
+			Name:          "web-range",
+			ListenSpec:    "20000-20099",
+			TargetSpec:    "127.0.0.1:20000-20099",
+			PortCount:     100,
+			ActiveStreams: 2,
+			RXBytes:       2048,
+			TXBytes:       1024,
+		}
+		if verbose {
+			r.ActivePorts = []admin.PortStatus{
+				{Port: 20005, ActiveStreams: 2, RXBytes: 2048, TXBytes: 1024},
+			}
+		}
+		return admin.StatusResponse{
+			Mode:          "edge",
+			UptimeSeconds: 42,
+			Version:       "v0.4.0",
+			Pool: admin.PoolStatus{
+				Healthy:      4,
+				Total:        4,
+				Mux:          "smux",
+				ControlRTTMs: 8.5,
+			},
+			Rules: []admin.RuleStatus{r},
+		}
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatalf("admin.Server.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// Compact table
+	out, err := runCLI(t, "status", "-s", sockPath)
+	if err != nil {
+		t.Fatalf("status compact failed: %v", err)
+	}
+	if !strings.Contains(out, "4/4 healthy") || !strings.Contains(out, "web-range [20000-20099]") {
+		t.Fatalf("unexpected compact status output:\n%s", out)
+	}
+	if strings.Contains(out, ":20005") {
+		t.Fatalf("compact status should not contain per-port breakdown:\n%s", out)
+	}
+
+	// Verbose table
+	vOut, err := runCLI(t, "status", "-s", sockPath, "--verbose")
+	if err != nil {
+		t.Fatalf("status verbose failed: %v", err)
+	}
+	if !strings.Contains(vOut, ":20005") {
+		t.Fatalf("verbose status missing :20005:\n%s", vOut)
+	}
+
+	// JSON output
+	jOut, err := runCLI(t, "status", "-s", sockPath, "--verbose", "--json")
+	if err != nil {
+		t.Fatalf("status json failed: %v", err)
+	}
+	var parsed admin.StatusResponse
+	if err := json.Unmarshal([]byte(jOut), &parsed); err != nil {
+		t.Fatalf("status --json produced invalid JSON: %v\n%s", err, jOut)
+	}
+	if parsed.Mode != "edge" || parsed.Pool.Healthy != 4 || len(parsed.Rules[0].ActivePorts) != 1 {
+		t.Fatalf("unexpected parsed JSON status: %+v", parsed)
 	}
 }

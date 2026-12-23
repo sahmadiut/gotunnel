@@ -101,6 +101,7 @@ func runEdgeWithConfig(parentCtx context.Context, cfg *config.EdgeConfig, logLev
 	if err != nil {
 		return err
 	}
+	srv.SetVersion(Version)
 
 	ctx, stop := signal.NotifyContext(parentCtx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -137,6 +138,7 @@ func runExitWithConfig(parentCtx context.Context, cfg *config.ExitConfig, logLev
 	if err != nil {
 		return err
 	}
+	cli.SetVersion(Version)
 
 	ctx, stop := signal.NotifyContext(parentCtx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

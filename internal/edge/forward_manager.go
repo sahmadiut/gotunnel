@@ -8,7 +8,9 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
+	"github.com/sahmadiut/gotunnel/internal/admin"
 	"github.com/sahmadiut/gotunnel/internal/config"
 	"github.com/sahmadiut/gotunnel/internal/logging"
 	"github.com/sahmadiut/gotunnel/internal/protocol"
@@ -33,17 +35,20 @@ type boundListener struct {
 // ForwardManager binds TCP listeners for all active ports across resolved forwarding rules
 // and relays accepted client connections over pooled mux streams to Exit.
 type ForwardManager struct {
-	cfg    *config.EdgeConfig
-	rules  []config.ResolvedForwardRule
-	pool   *SessionPool
-	logger *slog.Logger
+	cfg        *config.EdgeConfig
+	rules      []config.ResolvedForwardRule
+	pool       *SessionPool
+	graceQueue *GraceQueue
+	logger     *slog.Logger
 
-	mu          sync.Mutex
-	listeners   []boundListener
-	ruleMetrics map[uint16]*RuleMetrics
-	portMetrics map[uint16]*RuleMetrics
-	closed      bool
-	wg          sync.WaitGroup
+	mu           sync.Mutex
+	listeners    []boundListener
+	ruleMetrics  map[uint16]*RuleMetrics
+	portMetrics  map[uint16]*RuleMetrics
+	closed       bool
+	streamCancel context.CancelFunc
+	acceptWg     sync.WaitGroup
+	activeWg     sync.WaitGroup
 }
 
 // NewForwardManager constructs a ForwardManager for the validated rules.
@@ -59,14 +64,21 @@ func NewForwardManager(cfg *config.EdgeConfig, rules []config.ResolvedForwardRul
 			pm[p] = &RuleMetrics{}
 		}
 	}
+	gq := NewGraceQueue(cfg.Resilience.GraceQueueSize, cfg.Resilience.GracePeriod.Std())
 	return &ForwardManager{
 		cfg:         cfg,
 		rules:       rules,
 		pool:        pool,
+		graceQueue:  gq,
 		logger:      logger,
 		ruleMetrics: rm,
 		portMetrics: pm,
 	}
+}
+
+// GraceQueue returns the ForwardManager's event-driven GraceQueue.
+func (fm *ForwardManager) GraceQueue() *GraceQueue {
+	return fm.graceQueue
 }
 
 // Start binds all active rule listeners and starts accepting client traffic.
@@ -78,7 +90,10 @@ func (fm *ForwardManager) Start(ctx context.Context) error {
 		KeepAliveCount:    fm.cfg.Resilience.TCPKeepaliveCount,
 	})
 
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+
 	fm.mu.Lock()
+	fm.streamCancel = streamCancel
 	for _, rule := range fm.rules {
 		for _, port := range rule.ActivePorts {
 			addr := net.JoinHostPort(rule.ListenIP, strconv.Itoa(int(port)))
@@ -89,7 +104,9 @@ func (fm *ForwardManager) Start(ctx context.Context) error {
 					_ = b.ln.Close()
 				}
 				fm.listeners = nil
+				fm.streamCancel = nil
 				fm.mu.Unlock()
+				streamCancel()
 				return fmt.Errorf("bind forward rule %q on %s: %w", rule.Name, addr, err)
 			}
 			fm.listeners = append(fm.listeners, boundListener{
@@ -103,24 +120,64 @@ func (fm *ForwardManager) Start(ctx context.Context) error {
 	fm.mu.Unlock()
 
 	for _, b := range bound {
-		fm.wg.Add(1)
+		fm.acceptWg.Add(1)
 		go func(bl boundListener) {
-			defer fm.wg.Done()
-			fm.acceptLoop(ctx, bl)
+			defer fm.acceptWg.Done()
+			fm.acceptLoop(ctx, streamCtx, bl)
 		}(b)
 	}
 	return nil
 }
 
-// Close closes all bound forward listeners and waits for accept loops to exit.
-func (fm *ForwardManager) Close() {
+// StopAccepting closes all bound forward listeners so no new user connections are accepted,
+// while allowing existing in-flight streams to continue draining.
+func (fm *ForwardManager) StopAccepting() {
 	fm.mu.Lock()
 	fm.closed = true
 	for _, b := range fm.listeners {
 		_ = b.ln.Close()
 	}
 	fm.mu.Unlock()
-	fm.wg.Wait()
+	fm.acceptWg.Wait()
+}
+
+// WaitDrain waits up to timeout for all currently active user streams to finish cleanly.
+// Returns true if all streams finished before timeout, false otherwise.
+func (fm *ForwardManager) WaitDrain(timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		fm.activeWg.Wait()
+		close(done)
+	}()
+	if timeout <= 0 {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// Close stops accepting new connections, cancels any remaining active streams, and waits for all goroutines.
+func (fm *ForwardManager) Close() {
+	fm.StopAccepting()
+	fm.mu.Lock()
+	cancel := fm.streamCancel
+	fm.streamCancel = nil
+	fm.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	fm.activeWg.Wait()
 }
 
 // RuleStats returns the atomic metrics struct for a rule ID (or nil if unknown).
@@ -133,21 +190,70 @@ func (fm *ForwardManager) PortStats(port uint16) *RuleMetrics {
 	return fm.portMetrics[port]
 }
 
-func (fm *ForwardManager) acceptLoop(ctx context.Context, bl boundListener) {
+// RuleStatuses builds admin RuleStatus snapshots for all configured rules.
+// When verbose is true, range rules include per-port entries for ports with active streams or non-zero traffic.
+func (fm *ForwardManager) RuleStatuses(verbose bool) []admin.RuleStatus {
+	out := make([]admin.RuleStatus, 0, len(fm.rules))
+	for _, r := range fm.rules {
+		listenSpec := fmt.Sprintf("%d", r.ListenStart)
+		if r.ListenEnd > r.ListenStart {
+			listenSpec = fmt.Sprintf("%d-%d", r.ListenStart, r.ListenEnd)
+		}
+		targetSpec := net.JoinHostPort(r.TargetHost, strconv.Itoa(int(r.TargetStart)))
+		if r.TargetEnd > r.TargetStart {
+			targetSpec = fmt.Sprintf("%s:%d-%d", r.TargetHost, r.TargetStart, r.TargetEnd)
+		}
+
+		rs := admin.RuleStatus{
+			Name:       r.Name,
+			ListenSpec: listenSpec,
+			TargetSpec: targetSpec,
+			PortCount:  len(r.ActivePorts),
+		}
+		if rm := fm.ruleMetrics[r.RuleID]; rm != nil {
+			rs.ActiveStreams = rm.ActiveStreams.Load()
+			rs.RXBytes = rm.RxBytes.Load()
+			rs.TXBytes = rm.TxBytes.Load()
+		}
+		if verbose && len(r.ActivePorts) > 1 {
+			for _, p := range r.ActivePorts {
+				pm := fm.portMetrics[p]
+				if pm == nil {
+					continue
+				}
+				active := pm.ActiveStreams.Load()
+				rx := pm.RxBytes.Load()
+				tx := pm.TxBytes.Load()
+				if active > 0 || rx > 0 || tx > 0 {
+					rs.ActivePorts = append(rs.ActivePorts, admin.PortStatus{
+						Port:          p,
+						ActiveStreams: active,
+						RXBytes:       rx,
+						TXBytes:       tx,
+					})
+				}
+			}
+		}
+		out = append(out, rs)
+	}
+	return out
+}
+
+func (fm *ForwardManager) acceptLoop(acceptCtx context.Context, streamCtx context.Context, bl boundListener) {
 	for {
 		userConn, err := bl.ln.Accept()
 		if err != nil {
-			if ctx.Err() != nil || fm.isClosed() {
+			if acceptCtx.Err() != nil || fm.isClosed() {
 				return
 			}
 			fm.logger.Warn("forward listener accept error", logging.Rule(bl.rule.Name), logging.Port(bl.port), "err", err)
 			continue
 		}
 
-		fm.wg.Add(1)
+		fm.activeWg.Add(1)
 		go func(c net.Conn) {
-			defer fm.wg.Done()
-			fm.handleUserConn(ctx, bl.rule, bl.port, c)
+			defer fm.activeWg.Done()
+			fm.handleUserConn(streamCtx, bl.rule, bl.port, c)
 		}(userConn)
 	}
 }
@@ -161,9 +267,9 @@ func (fm *ForwardManager) isClosed() bool {
 func (fm *ForwardManager) handleUserConn(ctx context.Context, rule config.ResolvedForwardRule, listenPort uint16, userConn net.Conn) {
 	defer func() { _ = userConn.Close() }()
 
-	ps, err := fm.pool.AcquireLeastLoaded()
+	ps, err := fm.graceQueue.WaitForSession(ctx, userConn, fm.pool.AcquireLeastLoaded)
 	if err != nil {
-		fm.logger.Warn("no healthy tunnel session for inbound connection", logging.Rule(rule.Name), logging.Port(listenPort))
+		fm.logger.Warn("no healthy tunnel session for inbound connection", logging.Rule(rule.Name), logging.Port(listenPort), "err", err)
 		return
 	}
 

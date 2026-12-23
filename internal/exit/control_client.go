@@ -3,6 +3,7 @@ package exit
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,9 @@ type ControlClient struct {
 
 	mu             sync.RWMutex
 	activeSession  mux.MuxSession
+	activeWrite    func(byte, any) error
+	activeSeq      uint64
+	onDrain        func(protocol.DrainPayload)
 	smoothedRTTMs  float64
 	syncedOnceCh   chan struct{}
 	syncedOnce     sync.Once
@@ -61,6 +65,24 @@ func NewControlClient(
 		logger:            logger,
 		syncedOnceCh:      make(chan struct{}),
 	}
+}
+
+// SetOnDrain registers an optional callback invoked when Edge sends MsgDrain.
+func (c *ControlClient) SetOnDrain(fn func(protocol.DrainPayload)) {
+	c.mu.Lock()
+	c.onDrain = fn
+	c.mu.Unlock()
+}
+
+// SendDrain transmits a MsgDrain control frame over the active control stream.
+func (c *ControlClient) SendDrain(payload protocol.DrainPayload) error {
+	c.mu.RLock()
+	wf := c.activeWrite
+	c.mu.RUnlock()
+	if wf == nil {
+		return errors.New("no active control stream")
+	}
+	return wf(protocol.MsgDrain, payload)
 }
 
 // WaitSynced blocks until the first PortSync is applied or ctx cancels.
@@ -172,6 +194,19 @@ func (c *ControlClient) runControlStream(ctx context.Context, stream mux.MuxStre
 		return protocol.WriteControlFrame(stream, msgType, payload)
 	}
 
+	c.mu.Lock()
+	c.activeSeq++
+	mySeq := c.activeSeq
+	c.activeWrite = writeFrame
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		if c.activeSeq == mySeq {
+			c.activeWrite = nil
+		}
+		c.mu.Unlock()
+	}()
+
 	var lastAckNano atomic.Int64
 	lastAckNano.Store(time.Now().UnixNano())
 
@@ -253,7 +288,16 @@ func (c *ControlClient) runControlStream(ctx context.Context, stream mux.MuxStre
 				c.heartbeatCount.Add(1)
 			}
 		case protocol.MsgDrain:
-			c.logger.Info("received Drain signal from Edge")
+			var drain protocol.DrainPayload
+			if err := json.Unmarshal(raw, &drain); err == nil {
+				c.logger.Info("received Drain signal from Edge", "grace_ms", drain.GraceMs, "reason", drain.Reason)
+				c.mu.RLock()
+				fn := c.onDrain
+				c.mu.RUnlock()
+				if fn != nil {
+					fn(drain)
+				}
+			}
 		}
 	}
 

@@ -27,6 +27,7 @@ type SessionPool struct {
 	mu       sync.RWMutex
 	sessions map[string]*PooledSession
 	readyCh  chan struct{}
+	onReady  func()
 }
 
 // NewSessionPool creates an empty SessionPool.
@@ -37,7 +38,15 @@ func NewSessionPool() *SessionPool {
 	}
 }
 
-// Add registers a new PooledSession and signals NotifyReady().
+// SetOnReady registers a callback invoked whenever a new healthy session is added to the pool
+// (e.g. GraceQueue.NotifyPoolReady).
+func (p *SessionPool) SetOnReady(fn func()) {
+	p.mu.Lock()
+	p.onReady = fn
+	p.mu.Unlock()
+}
+
+// Add registers a new PooledSession, signals NotifyReady(), and invokes any registered onReady callback.
 func (p *SessionPool) Add(ps *PooledSession) {
 	if ps == nil {
 		return
@@ -47,11 +56,15 @@ func (p *SessionPool) Add(ps *PooledSession) {
 	}
 	p.mu.Lock()
 	p.sessions[ps.ID] = ps
+	onReady := p.onReady
 	p.mu.Unlock()
 
 	select {
 	case p.readyCh <- struct{}{}:
 	default:
+	}
+	if onReady != nil {
+		onReady()
 	}
 }
 
@@ -60,6 +73,26 @@ func (p *SessionPool) Remove(id string) {
 	p.mu.Lock()
 	delete(p.sessions, id)
 	p.mu.Unlock()
+}
+
+// MarkAllDraining marks every currently registered session as draining so no new streams are routed to them.
+func (p *SessionPool) MarkAllDraining() {
+	p.mu.RLock()
+	for _, ps := range p.sessions {
+		ps.Draining.Store(true)
+	}
+	p.mu.RUnlock()
+}
+
+// TotalActiveStreams returns the sum of active streams across all registered sessions.
+func (p *SessionPool) TotalActiveStreams() int64 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	var total int64
+	for _, ps := range p.sessions {
+		total += ps.ActiveStreams.Load()
+	}
+	return total
 }
 
 // AcquireLeastLoaded returns the healthy, non-draining session with the fewest active streams,

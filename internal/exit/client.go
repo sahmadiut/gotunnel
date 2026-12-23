@@ -6,24 +6,31 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 
+	"github.com/sahmadiut/gotunnel/internal/admin"
 	"github.com/sahmadiut/gotunnel/internal/config"
 	gtcrypto "github.com/sahmadiut/gotunnel/internal/crypto"
 	"github.com/sahmadiut/gotunnel/internal/mux"
+	"github.com/sahmadiut/gotunnel/internal/protocol"
 )
 
-// Client orchestrates Exit's outbound TLS+ECH pool, multiplexed sessions, ControlClient, and Forwarder.
+// Client orchestrates Exit's supervised outbound TLS+ECH pool, ControlClient, Forwarder, and AdminServer.
 type Client struct {
 	cfg           *config.ExitConfig
 	echConfigList []byte
 	forwarder     *Forwarder
+	pool          *PoolManager
 	control       *ControlClient
+	adminSrv      *admin.Server
 	logger        *slog.Logger
+	startedAt     time.Time
+	version       string
 
-	mu         sync.RWMutex
-	stopCancel context.CancelFunc
-	sessions   []mux.MuxSession
-	wg         sync.WaitGroup
+	mu           sync.Mutex
+	stopCancel   context.CancelFunc
+	wg           sync.WaitGroup
+	shutdownOnce sync.Once
 }
 
 // NewClient creates a validated Exit Client ready to connect to Edge.
@@ -49,15 +56,40 @@ func NewClient(cfg *config.ExitConfig, logger *slog.Logger) (*Client, error) {
 		echConfigList: echBytes,
 		forwarder:     NewForwarder(cfg, logger),
 		logger:        logger,
+		startedAt:     time.Now(),
+		version:       "dev",
 	}
+
+	backoffCfg := BackoffConfig{
+		BaseDelay:    cfg.Pool.ReconnectMinBackoff.Std(),
+		MaxDelay:     cfg.Pool.ReconnectMaxBackoff.Std(),
+		Multiplier:   cfg.Pool.ReconnectMultiplier,
+		HealthyReset: defaultHealthyReset,
+	}
+	c.pool = NewPoolManager(
+		cfg.Pool.Size,
+		cfg.Pool.Prewarm,
+		backoffCfg,
+		c.dialSlot,
+		c.serveSlot,
+		logger,
+	)
 	c.control = NewControlClient(
-		c,
+		c.pool,
 		c.forwarder,
 		cfg.Resilience.HeartbeatInterval.Std(),
 		cfg.Resilience.HeartbeatTimeout.Std(),
 		logger,
 	)
+	c.adminSrv = admin.NewServer(cfg.Server.AdminSocket, c.Status)
 	return c, nil
+}
+
+// SetVersion sets the build version string reported by the AdminServer.
+func (c *Client) SetVersion(v string) {
+	if v != "" {
+		c.version = v
+	}
 }
 
 // Forwarder returns Exit's Forwarder.
@@ -66,53 +98,55 @@ func (c *Client) Forwarder() *Forwarder { return c.forwarder }
 // Control returns Exit's ControlClient.
 func (c *Client) Control() *ControlClient { return c.control }
 
+// Pool returns Exit's supervised PoolManager.
+func (c *Client) Pool() *PoolManager { return c.pool }
+
 // TargetPoolSize implements SessionProvider.
 func (c *Client) TargetPoolSize() int {
-	return c.cfg.Pool.Size
+	return c.pool.TargetPoolSize()
 }
 
 // HealthySessions implements SessionProvider.
 func (c *Client) HealthySessions() []mux.MuxSession {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	out := make([]mux.MuxSession, 0, len(c.sessions))
-	for _, s := range c.sessions {
-		if s != nil && !s.IsClosed() {
-			out = append(out, s)
-		}
-	}
-	return out
+	return c.pool.HealthySessions()
 }
 
-// Start establishes pool.size outbound TLS+ECH mux sessions, starts stream accept loops,
-// and launches ControlClient in the background.
-func (c *Client) Start(ctx context.Context) error {
-	stopCtx, stopCancel := context.WithCancel(ctx)
+// Status builds a live admin.StatusResponse snapshot for Exit.
+func (c *Client) Status(verbose bool) admin.StatusResponse {
+	stats := c.pool.Stats()
+	return admin.StatusResponse{
+		Mode:          config.ModeExit,
+		UptimeSeconds: time.Since(c.startedAt).Seconds(),
+		Version:       c.version,
+		Pool: admin.PoolStatus{
+			Healthy:      stats.HealthyCount,
+			Total:        stats.TotalSlots,
+			Mux:          c.cfg.Pool.Mux,
+			TLSEngine:    c.cfg.TLS.Engine,
+			ControlRTTMs: c.control.SmoothedRTTMs(),
+			Reconnects:   stats.ReconnectCount,
+		},
+		Rules: c.forwarder.RuleStatuses(verbose),
+	}
+}
+
+// Start starts the local AdminServer, launches all per-slot pool supervisors concurrently,
+// and starts ControlClient in the background.
+func (c *Client) Start(_ context.Context) error {
+	stopCtx, stopCancel := context.WithCancel(context.Background())
+
 	c.mu.Lock()
 	c.stopCancel = stopCancel
 	c.mu.Unlock()
 
-	for i := 0; i < c.cfg.Pool.Size; i++ {
-		role := gtcrypto.RoleData
-		if i == 0 {
-			role = gtcrypto.RoleControl
+	if c.adminSrv != nil && c.adminSrv.SocketPath() != "" {
+		if err := c.adminSrv.Start(); err != nil {
+			c.logger.Warn("admin unix socket unavailable; continuing without local status socket",
+				"socket", c.adminSrv.SocketPath(), "err", err)
 		}
-		sess, err := c.dialSession(stopCtx, role)
-		if err != nil {
-			c.Close()
-			return fmt.Errorf("establish pool slot %d: %w", i, err)
-		}
-
-		c.mu.Lock()
-		c.sessions = append(c.sessions, sess)
-		c.mu.Unlock()
-
-		c.wg.Add(1)
-		go func(s mux.MuxSession) {
-			defer c.wg.Done()
-			c.acceptLoop(stopCtx, s)
-		}(sess)
 	}
+
+	c.pool.Start(stopCtx)
 
 	c.wg.Add(1)
 	go func() {
@@ -123,38 +157,61 @@ func (c *Client) Start(ctx context.Context) error {
 	return nil
 }
 
-// Run starts the Exit client and blocks until ctx is cancelled, then shuts down cleanly.
+// Run starts the Exit client and blocks until ctx is cancelled, then performs graceful Drain shutdown.
 func (c *Client) Run(ctx context.Context) error {
 	if err := c.Start(ctx); err != nil {
 		return err
 	}
 	<-ctx.Done()
-	c.Close()
+	c.Shutdown()
 	return nil
 }
 
-// Close cancels internal background loops, closes all pooled mux sessions,
-// and waits for background goroutines to exit.
+// Close is an alias for Shutdown.
 func (c *Client) Close() {
-	c.mu.Lock()
-	cancel := c.stopCancel
-	c.stopCancel = nil
-	all := c.sessions
-	c.sessions = nil
-	c.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	for _, s := range all {
-		if s != nil {
-			_ = s.Close()
-		}
-	}
-	c.wg.Wait()
+	c.Shutdown()
 }
 
-func (c *Client) dialSession(ctx context.Context, role byte) (mux.MuxSession, error) {
+// Shutdown performs graceful Drain: sends MsgDrain over the control channel, stops opening new slots,
+// waits briefly for active streams to complete, closes pool connections, and removes the admin socket file.
+func (c *Client) Shutdown() {
+	c.shutdownOnce.Do(func() {
+		drainWindow := c.cfg.Resilience.GracePeriod.Std()
+		if drainWindow <= 0 {
+			drainWindow = 4 * time.Second
+		}
+
+		// 1. Notify Edge via MsgDrain and stop opening new reconnect slots.
+		_ = c.control.SendDrain(protocol.DrainPayload{
+			GraceMs: drainWindow.Milliseconds(),
+			Reason:  "exit shutdown",
+		})
+		c.pool.StopReconnecting()
+
+		// 2. Wait briefly for active streams to complete.
+		if !c.forwarder.WaitActiveStreams(drainWindow) {
+			c.logger.Warn("exit drain window expired; closing remaining active streams", "drain_window", drainWindow)
+		}
+
+		// 3. Cancel internal loops, close all pool sessions, wait for goroutines, and remove admin socket.
+		c.mu.Lock()
+		stopCancel := c.stopCancel
+		c.stopCancel = nil
+		c.mu.Unlock()
+
+		if stopCancel != nil {
+			stopCancel()
+		}
+		c.pool.Close()
+		c.wg.Wait()
+
+		if c.adminSrv != nil {
+			_ = c.adminSrv.Close()
+		}
+	})
+}
+
+func (c *Client) dialSlot(ctx context.Context, _ int, role byte) (mux.MuxSession, error) {
 	tlsConn, err := gtcrypto.DialTLS(ctx, c.cfg.Server.Addr, gtcrypto.DialConfig{
 		Engine:             c.cfg.TLS.Engine,
 		Fingerprint:        c.cfg.TLS.Fingerprint,
@@ -191,7 +248,7 @@ func (c *Client) dialSession(ctx context.Context, role byte) (mux.MuxSession, er
 	return sess, nil
 }
 
-func (c *Client) acceptLoop(ctx context.Context, sess mux.MuxSession) {
+func (c *Client) serveSlot(ctx context.Context, _ int, sess mux.MuxSession) {
 	stop := context.AfterFunc(ctx, func() {
 		_ = sess.Close()
 	})

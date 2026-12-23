@@ -27,11 +27,14 @@ type TunnelListener struct {
 	control    *ControlServer
 	logger     *slog.Logger
 
-	ln      net.Listener
-	connSeq atomic.Uint64
-	wg      sync.WaitGroup
-	mu      sync.Mutex
-	closed  bool
+	AuthFailures atomic.Uint64
+
+	ln         net.Listener
+	connSeq    atomic.Uint64
+	wg         sync.WaitGroup
+	mu         sync.Mutex
+	closed     bool
+	connCancel context.CancelFunc
 }
 
 // NewTunnelListener builds a TunnelListener with loaded certificates and ECH keys.
@@ -128,12 +131,17 @@ func (t *TunnelListener) Listen(ctx context.Context) (net.Addr, error) {
 }
 
 // Serve accepts incoming tunnel connections until ctx is cancelled or Close is called.
+// Active sessions remain alive until the caller completes graceful Drain and calls CloseSessions/Wait.
 func (t *TunnelListener) Serve(ctx context.Context) error {
 	t.mu.Lock()
 	ln := t.ln
+	connCtx, connCancel := context.WithCancel(context.Background())
+	t.connCancel = connCancel
 	t.mu.Unlock()
+
 	if ln == nil {
 		if _, err := t.Listen(ctx); err != nil {
+			connCancel()
 			return err
 		}
 		t.mu.Lock()
@@ -150,7 +158,6 @@ func (t *TunnelListener) Serve(ctx context.Context) error {
 		rawConn, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil || t.isClosed() {
-				t.wg.Wait()
 				return nil
 			}
 			t.logger.Warn("tunnel listener accept error", "err", err)
@@ -160,12 +167,12 @@ func (t *TunnelListener) Serve(ctx context.Context) error {
 		t.wg.Add(1)
 		go func(c net.Conn) {
 			defer t.wg.Done()
-			t.handleConn(ctx, c)
+			t.handleConn(connCtx, c)
 		}(rawConn)
 	}
 }
 
-// Close closes the underlying listener.
+// Close closes the underlying listener (stopping new tunnel connections).
 func (t *TunnelListener) Close() error {
 	t.mu.Lock()
 	t.closed = true
@@ -175,6 +182,18 @@ func (t *TunnelListener) Close() error {
 		return ln.Close()
 	}
 	return nil
+}
+
+// CancelConnections cancels the internal connection context and waits for all handler goroutines to exit.
+func (t *TunnelListener) CancelConnections() {
+	t.mu.Lock()
+	cancel := t.connCancel
+	t.connCancel = nil
+	t.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	t.wg.Wait()
 }
 
 func (t *TunnelListener) isClosed() bool {
@@ -218,6 +237,7 @@ func (t *TunnelListener) handleConn(ctx context.Context, rawConn net.Conn) {
 		NonceCache:   t.nonceCache,
 	})
 	if err != nil {
+		t.AuthFailures.Add(1)
 		_ = t.decoy.FallbackToHTTPDecoy(ctx, tlsConn, buffered)
 		return
 	}
