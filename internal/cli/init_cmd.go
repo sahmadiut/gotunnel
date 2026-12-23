@@ -2,8 +2,10 @@ package cli
 
 import (
 	"fmt"
+	"path/filepath"
 
 	"github.com/sahmadiut/gotunnel/internal/config"
+	gtcrypto "github.com/sahmadiut/gotunnel/internal/crypto"
 	"github.com/spf13/cobra"
 )
 
@@ -33,7 +35,7 @@ func newInitEdgeCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "edge",
-		Short: "Generate an Edge configuration file and Join Token",
+		Short: "Generate an Edge configuration file, ECH keys, inner TLS cert, and Join Token",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, token, err := config.BuildEdgeConfig(config.EdgeInitOptions{
 				PublicHost:    publicHost,
@@ -44,10 +46,20 @@ func newInitEdgeCmd() *cobra.Command {
 				InnerSNI:      innerSNI,
 				Forwards:      forwards,
 				ForwardRanges: forwardRanges,
+				ECHGenerator:  gtcrypto.RealECHGenerator{},
 			})
 			if err != nil {
 				return err
 			}
+
+			outDir := filepath.Dir(outPath)
+			certPath := filepath.Join(outDir, "inner.crt")
+			keyPath := filepath.Join(outDir, "inner.key")
+			if err := gtcrypto.GenerateSelfSignedCert(cfg.TLS.InnerSNI, certPath, keyPath); err != nil {
+				return fmt.Errorf("generate inner TLS certificate: %w", err)
+			}
+			cfg.TLS.CertFile = certPath
+			cfg.TLS.KeyFile = keyPath
 
 			if err := config.WriteYAMLFile(outPath, cfg); err != nil {
 				return err
@@ -55,6 +67,7 @@ func newInitEdgeCmd() *cobra.Command {
 
 			out := cmd.OutOrStdout()
 			fmt.Fprintf(out, "Edge configuration written to %s\n", outPath)
+			fmt.Fprintf(out, "Inner TLS cert/key written to %s and %s\n", certPath, keyPath)
 			fmt.Fprintf(out, "Join Token: %s\n", token)
 			return nil
 		},
