@@ -116,6 +116,29 @@ func TestCLI_InitEdge_TokenDecode_InitExit_Flow(t *testing.T) {
 	if exitCfg.Pool.Size != 6 || exitCfg.TLS.Fingerprint != "firefox" {
 		t.Errorf("exit CLI flags not applied: pool.size=%d fingerprint=%q", exitCfg.Pool.Size, exitCfg.TLS.Fingerprint)
 	}
+	if !exitCfg.TLS.InsecureSkipVerify {
+		t.Errorf("expected init exit to default tls.insecure_skip_verify to true")
+	}
+	rawExitYAML, err := os.ReadFile(exitPath)
+	if err != nil {
+		t.Fatalf("read exit.yaml: %v", err)
+	}
+	if !strings.Contains(string(rawExitYAML), "insecure_skip_verify: true") {
+		t.Errorf("expected exit.yaml to explicitly contain 'insecure_skip_verify: true', got:\n%s", string(rawExitYAML))
+	}
+
+	// Verify that an explicit manual override to false is preserved by the config loader.
+	overridden := strings.Replace(string(rawExitYAML), "insecure_skip_verify: true", "insecure_skip_verify: false", 1)
+	if err := os.WriteFile(exitPath, []byte(overridden), 0o600); err != nil {
+		t.Fatalf("write overridden exit.yaml: %v", err)
+	}
+	manualCfg, err := config.LoadExitConfig(exitPath)
+	if err != nil {
+		t.Fatalf("LoadExitConfig (explicit false) failed: %v", err)
+	}
+	if manualCfg.TLS.InsecureSkipVerify {
+		t.Errorf("expected explicit insecure_skip_verify: false to be preserved by loader")
+	}
 }
 
 func TestCLI_Version(t *testing.T) {

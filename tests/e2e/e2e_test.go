@@ -760,3 +760,112 @@ func TestE2E_CLISmokeTest(t *testing.T) {
 		t.Fatalf("unexpected version output:\n%s", string(verOut))
 	}
 }
+
+func TestE2E_InitEdgeAndInitExit_ConnectWithoutManualEdit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	dir := t.TempDir()
+	edgeYAML := filepath.Join(dir, "edge.yaml")
+	exitYAML := filepath.Join(dir, "exit.yaml")
+
+	backendAddr := startEchoBackend(t, "127.0.0.1:0")
+	tunnelPort := findFreeContiguousPorts(t, "127.0.0.1", 44100, 1)
+	forwardPort := findFreeContiguousPorts(t, "127.0.0.1", tunnelPort+20, 1)
+
+	// Simulate 'gotunnel init edge'
+	edgeInitCfg, token, err := config.BuildEdgeConfig(config.EdgeInitOptions{
+		PublicHost:   "127.0.0.1",
+		TunnelPort:   tunnelPort,
+		OuterSNI:     "decoy.example.com",
+		InnerSNI:     "tunnel.internal",
+		Forwards:     []string{fmt.Sprintf("echo=127.0.0.1:%d->%s", forwardPort, backendAddr)},
+		ECHGenerator: gtcrypto.RealECHGenerator{},
+	})
+	if err != nil {
+		t.Fatalf("BuildEdgeConfig: %v", err)
+	}
+	certPath := filepath.Join(dir, "inner.crt")
+	keyPath := filepath.Join(dir, "inner.key")
+	if err := gtcrypto.GenerateSelfSignedCert(edgeInitCfg.TLS.InnerSNI, certPath, keyPath); err != nil {
+		t.Fatalf("GenerateSelfSignedCert: %v", err)
+	}
+	edgeInitCfg.TLS.CertFile = certPath
+	edgeInitCfg.TLS.KeyFile = keyPath
+	edgeInitCfg.Listen.AdminSocket = filepath.Join(dir, "edge.sock")
+	if err := config.WriteYAMLFile(edgeYAML, edgeInitCfg); err != nil {
+		t.Fatalf("WriteYAMLFile(edge): %v", err)
+	}
+
+	// Simulate 'gotunnel init exit' with zero manual edits to TLS settings.
+	exitInitCfg, err := config.BuildExitConfig(config.ExitInitOptions{
+		Token:       token,
+		PoolSize:    2,
+		Fingerprint: "chrome",
+		TLSEngine:   config.TLSEngineUTLS,
+		Mux:         config.MuxSmux,
+	})
+	if err != nil {
+		t.Fatalf("BuildExitConfig: %v", err)
+	}
+	exitInitCfg.Server.AdminSocket = filepath.Join(dir, "exit.sock")
+	if err := config.WriteYAMLFile(exitYAML, exitInitCfg); err != nil {
+		t.Fatalf("WriteYAMLFile(exit): %v", err)
+	}
+
+	// Reload both configs from disk exactly as 'gotunnel edge' and 'gotunnel exit' do.
+	edgeCfg, err := config.LoadEdgeConfig(edgeYAML)
+	if err != nil {
+		t.Fatalf("LoadEdgeConfig: %v", err)
+	}
+	exitCfg, err := config.LoadExitConfig(exitYAML)
+	if err != nil {
+		t.Fatalf("LoadExitConfig: %v", err)
+	}
+	if !exitCfg.TLS.InsecureSkipVerify {
+		t.Fatalf("expected generated exit.yaml to have tls.insecure_skip_verify=true")
+	}
+
+	edgeSrv, err := edge.NewServer(edgeCfg, nil, nil)
+	if err != nil {
+		t.Fatalf("edge.NewServer: %v", err)
+	}
+	if _, err := edgeSrv.StartListeners(ctx); err != nil {
+		t.Fatalf("edgeSrv.StartListeners: %v", err)
+	}
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		_ = edgeSrv.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		edgeSrv.Shutdown()
+		<-srvDone
+	})
+
+	exitCli, err := exit.NewClient(exitCfg, nil)
+	if err != nil {
+		t.Fatalf("exit.NewClient: %v", err)
+	}
+	if err := exitCli.Start(ctx); err != nil {
+		t.Fatalf("exitCli.Start: %v", err)
+	}
+	t.Cleanup(exitCli.Shutdown)
+
+	syncCtx, syncCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer syncCancel()
+	if err := exitCli.Control().WaitSynced(syncCtx); err != nil {
+		t.Fatalf("init-generated Exit failed to connect and sync with init-generated Edge: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for exitCli.Pool().Stats().HealthyCount < 2 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := exitCli.Pool().Stats().HealthyCount; got != 2 {
+		t.Fatalf("healthy pool count = %d, want 2", got)
+	}
+
+	verifyEchoSHA256(t, fmt.Sprintf("127.0.0.1:%d", forwardPort), 16*1024)
+}

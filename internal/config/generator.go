@@ -179,11 +179,12 @@ func BuildExitConfig(opts ExitInitOptions) (*ExitConfig, error) {
 			Addr: payload.Addr,
 		},
 		TLS: ExitTLSConfig{
-			Engine:        strings.TrimSpace(opts.TLSEngine),
-			Fingerprint:   strings.TrimSpace(opts.Fingerprint),
-			InnerSNI:      payload.InnerSNI,
-			OuterSNI:      payload.OuterSNI,
-			ECHConfigList: payload.ECHConfigList,
+			Engine:             strings.TrimSpace(opts.TLSEngine),
+			Fingerprint:        strings.TrimSpace(opts.Fingerprint),
+			InnerSNI:           payload.InnerSNI,
+			OuterSNI:           payload.OuterSNI,
+			ECHConfigList:      payload.ECHConfigList,
+			InsecureSkipVerify: true, // Edge init generates a self-signed inner cert; authenticity is guaranteed by static ECH + EKM-HMAC mutual auth.
 		},
 		Auth: ExitAuthConfig{
 			Secret: payload.Secret,

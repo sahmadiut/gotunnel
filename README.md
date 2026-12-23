@@ -1,6 +1,8 @@
 # GoTunnel
 
-GoTunnel is a single-binary, ECH-enabled reverse TCP tunnel written in Go. An **Exit** node behind NAT/firewalls dials out to a public **Edge** node over TLS 1.3 with static out-of-band Encrypted Client Hello (ECH) and uTLS browser mimicry, enabling high-throughput single-port and port-range TCP forwarding with two-stage decoy indistinguishability.
+[فارسی (README.fa.md)](README.fa.md)
+
+GoTunnel is a single-binary, ECH-enabled reverse TCP tunnel written in Go. An **Exit** node behind NAT or firewalls dials out to a public **Edge** node over TLS 1.3 with static out-of-band Encrypted Client Hello (ECH) and uTLS browser mimicry, enabling high-throughput single-port and port-range TCP forwarding with two-stage decoy indistinguishability.
 
 ## Quick Install (Linux)
 
@@ -22,46 +24,51 @@ curl -fsSL https://raw.githubusercontent.com/sahmadiut/gotunnel/main/install.sh 
 - **Static Out-of-Band ECH + uTLS**: Zero DNS dependency for ECH; supports `utls` (`chrome`, `firefox`, `safari`, `randomized`) and Go `stdlib` TLS 1.3.
 - **1-RTT EKM-HMAC Mutual Auth**: Binds authentication directly to the TLS 1.3 handshake via RFC 5705 `ExportKeyingMaterial`, protected by a 64-shard bounded replay nonce cache.
 - **Two-Stage Decoy Routing**:
-  - **Stage 1 (L4)**: Non-TLS or non-ECH probes splice directly at TCP layer to a real TLS decoy (`decoy.tls_addr`).
+  - **Stage 1 (L4)**: Non-TLS or non-ECH probes splice directly at the TCP layer to a real TLS decoy (`decoy.tls_addr`).
   - **Stage 2 (Silent HTTP Fallback)**: GREASE/invalid ECH, mismatched inner SNI, or failed HMAC silently replay to `decoy.http_upstream` with zero error leaks.
 - **Multiplexed Pool & Zero-Alloc Relay**: Supports `smux` v2 (default) and `h2` over a supervised multi-connection pool with 32 KiB `sync.Pool` bidirectional relay buffers and a 6-byte binary stream header.
-- **First-Class Port Ranges & PROXY Protocol v2**: Single ports, contiguous 1:1 ranges, shifted ranges, fan-in, `exclude_ports`, Exit-side `target_overrides`, and optional PROXY protocol v2 headers.
+- **First-Class Port Ranges & PROXY Protocol v2**: Single ports, contiguous 1:1 ranges, shifted ranges, many-to-one fan-in, `exclude_ports`, Exit-side `target_overrides`, and optional PROXY protocol v2 headers.
 - **Self-Healing Resilience**: Event-driven zero-polling `GraceQueue` on Edge, per-slot Exponential Backoff + Full Jitter with 5s Healthy Reset on Exit, automatic control channel failover, graceful `Drain` on `SIGTERM`/`SIGINT`, and local Unix socket observability (`gotunnel status`).
 
 ## Quickstart
 
-### 1. Initialize Edge (generates ECH keys, inner cert, `edge.yaml`, and Join Token)
+### 1. Initialize Edge
+
+Generates ECH keys, a self-signed inner TLS certificate (`inner.crt` / `inner.key`), `edge.yaml`, and a `GTK1.` Join Token:
 
 ```bash
 gotunnel init edge \
   --public-host edge.example.com \
   --tunnel-port 443 \
-  --decoy-tls 127.0.0.1:8443 \
-  --decoy-http http://127.0.0.1:8080 \
-  --outer-sni cdn.example.com \
+  --decoy-tls www.cloudflare.com:443 \
+  --outer-sni www.cloudflare.com \
   --inner-sni tunnel.internal \
-  --forward ssh=0.0.0.0:2222->127.0.0.1:22 \
-  --forward-range apps=0.0.0.0:20000-20099->127.0.0.1:20000-20099 \
+  --forward 'ssh=0.0.0.0:2222->127.0.0.1:22' \
+  --forward-range 'apps=0.0.0.0:20000-20099->127.0.0.1:20000-20099' \
   --out /etc/gotunnel/edge.yaml
 ```
 
-Inspect a generated Join Token (secret is masked automatically):
+> **Shell Quoting Note:** Always wrap `--forward` and `--forward-range` values containing `->` in single quotes (`'...'`). In `bash` and `zsh`, an unquoted `>` is interpreted as shell output redirection, which silently truncates the argument and creates an empty file in your current directory.
+
+Inspect a generated Join Token (the shared secret is masked automatically):
 
 ```bash
-gotunnel token decode GTK1.<payload>
+gotunnel token decode 'GTK1.<payload>'
 ```
 
 ### 2. Initialize Exit from the Join Token
 
 ```bash
 gotunnel init exit \
-  --token GTK1.<payload> \
+  --token 'GTK1.<payload>' \
   --pool-size 8 \
   --fingerprint chrome \
   --tls-engine utls \
   --mux smux \
   --out /etc/gotunnel/exit.yaml
 ```
+
+`gotunnel init exit` automatically writes `tls.insecure_skip_verify: true` so Exit connects cleanly to Edge's self-signed inner certificate without manual editing.
 
 ### 3. Run Edge & Exit
 
@@ -86,38 +93,147 @@ gotunnel status -s /run/gotunnel/edge.sock --verbose
 gotunnel status -s /run/gotunnel/edge.sock --json
 ```
 
-## Port-Range Configuration Examples
+## Parameter Reference
+
+### Edge Parameters (`edge.yaml` & `init edge`)
+
+| CLI Flag | YAML Key | Description |
+| :--- | :--- | :--- |
+| `--public-host` | `listen.public_host` | Public IP address or domain name of the Edge server. Embedded in the `GTK1.` Join Token so Exit knows where to dial. |
+| `--tunnel-port` | `listen.tunnel_addr` | Public TCP port Edge listens on for Exit tunnel connections (default `443`, listening on `[::]:<port>`). |
+| `--outer-sni` | `tls.outer_sni` | Cleartext SNI visible on the wire in the ECH outer ClientHello (for example, `www.cloudflare.com` or your decoy domain). Defaults to `--public-host`. |
+| `--inner-sni` | `tls.inner_sni` | Encrypted SNI inside the ECH inner ClientHello (default `tunnel.internal`). Hidden from passive observers and matched against Edge's inner TLS certificate. |
+| `--decoy-tls` | `decoy.tls_addr` | **Stage 1 (L4) anti-probing decoy** (`host:port`). Non-TLS or non-ECH probes are spliced raw at TCP layer directly to this upstream TLS server. If you do not run a local web server, you can point this to a real HTTPS host matching `outer_sni` (for example, `www.cloudflare.com:443`). |
+| `--decoy-http` | `decoy.http_upstream` | **Stage 2 (L7) anti-probing decoy** (`http://host:port`). Connections that fail ECH decryption, send a wrong inner SNI, or fail EKM-HMAC auth are silently replayed to this HTTP upstream instead of closing with an error. Optional if only Stage 1 is needed. |
+| `--forward` | `forwards[]` | Repeatable single-port forward rule: `'name=listen_ip:port->target_host:port'`. |
+| `--forward-range` | `forwards[]` | Repeatable port-range forward rule: `'name=listen_ip:start-end->target_host:start-end'`, `'name=listen_ip:start-end->target_host'` (1:1), or `'name=listen_ip:start-end->target_host:port'` (fan-in). |
+
+### Forward Rule Options (`forwards[]`)
 
 ```yaml
 forwards:
-  # Single port
+  # 1. Single port
   - name: "ssh"
     listen: "0.0.0.0:2222"
     target: "127.0.0.1:22"
 
-  # Contiguous 1:1 100-port range with excluded port
+  # 2. Contiguous 1:1 port range with excluded ports
   - name: "app-range-100"
     listen_ip: "0.0.0.0"
     listen_range: "20000-20099"
     target_host: "127.0.0.1"
     target_range: "20000-20099"
-    exclude_ports: [20013]
+    exclude_ports: [20013, 20042]
 
-  # Shifted range with PROXY protocol v2
+  # 3. Shifted range with PROXY protocol v2 (passes real client IP to backend)
   - name: "shifted-services"
     listen_ip: "0.0.0.0"
     listen_range: "30000-30049"
     target_host: "127.0.0.1"
     target_range: "10000-10049"
     proxy_protocol: true
+
+  # 4. Many-to-one fan-in (all ports in listen_range forward to one backend port)
+  - name: "ingress-fan-in"
+    listen_ip: "0.0.0.0"
+    listen_range: "40000-40019"
+    target_host: "127.0.0.1"
+    target_range: "8080"
 ```
 
-See `configs/edge.example.yaml` and `configs/exit.example.yaml` for full configuration references.
+- **`exclude_ports`**: Skips specific ports inside a `listen_range` without splitting the rule.
+- **`proxy_protocol: true`**: Prepends a binary **PROXY protocol v2** header containing the original client IP and port before relaying application bytes (your backend service must have PROXY protocol v2 enabled).
+
+### Exit Parameters (`exit.yaml` & `init exit`)
+
+| CLI Flag | YAML Key | Description |
+| :--- | :--- | :--- |
+| `--pool-size` | `pool.size` | Number of persistent multiplexed tunnel connections kept open to Edge. Recommended ranges: **`4–6`** for light/personal traffic, **`8–12`** for medium or busy multi-user servers, **`12–16`** for heavy throughput or high-latency links. |
+| `--mux` | `pool.mux` | Stream multiplexer engine: **`smux`** (default; lowest overhead, high throughput, built-in keepalives) or **`h2`** (HTTP/2 framing; useful if an intermediary inspects or shapes non-HTTP/2 traffic). Must match Edge's `pool.mux`. |
+| `--tls-engine` | `tls.engine` | **`utls`** (default; mimics real browser TLS fingerprints) or **`stdlib`** (Go standard library TLS 1.3; simpler fallback if a specific uTLS fingerprint ever has compatibility issues). |
+| `--fingerprint` | `tls.fingerprint` | Browser ClientHello fingerprint used when `tls.engine: utls`: `chrome` (default), `firefox`, `safari`, or `randomized`. |
+| *(auto-set)* | `tls.insecure_skip_verify` | Defaults to `true` in `gotunnel init exit` because `gotunnel init edge` generates a self-signed certificate for `inner_sni`. **Why this is safe:** peer authenticity is still cryptographically enforced by static out-of-band ECH keys and 1-RTT RFC 5705 EKM-bound HMAC-SHA256 mutual authentication using the shared secret—an attacker without the secret cannot complete a session. Set to `false` only if you install a CA-trusted certificate for `inner_sni`. |
+
+### Resilience Parameters (`resilience` on Edge & Exit)
+
+| YAML Key | Default | Description |
+| :--- | :--- | :--- |
+| `grace_period` | `10s` *(Edge)* | How long Edge holds newly arrived inbound client connections in `GraceQueue` while waiting for Exit to reconnect before dropping them. |
+| `grace_queue_size` | `256` *(Edge)* | Maximum number of pending inbound client connections queued during a temporary disconnect. |
+| `tcp_user_timeout` | `30s` | Linux `TCP_USER_TIMEOUT` for fast detection of dead/blackholed TCP sockets. |
+| `tcp_keepalive_idle` / `interval` / `count` | `15s` / `5s` / `3` | OS-level TCP keepalive probes to prevent NAT/firewall idle timeouts. |
+| `smux_keepalive_interval` / `timeout` | `10s` / `30s` | Multiplexer-layer keepalive pings and dead-session timeout. |
+| `heartbeat_interval` / `timeout` | `5s` / `15s` | Control-channel ping/pong interval and failover timeout. |
+
+See `configs/edge.example.yaml` and `configs/exit.example.yaml` for complete annotated configuration files.
+
+## Logging
+
+GoTunnel uses structured logging (`log/slog`) with optional automatic log rotation via `lumberjack`.
+
+### Configuration Options (`logging`)
+
+| Key | Values / Default | Description |
+| :--- | :--- | :--- |
+| `level` | `debug`, `info` *(default)*, `warn`, `error` | Minimum log severity. Use `info` for normal operation and `debug` to trace individual stream/dial events. |
+| `format` | `json` *(default)*, `text` | `json` for log collectors (`journald`, Loki, ELK) or `text` for clean human-readable terminal output. |
+| `file` | `""` *(stderr)* | Optional file path (for example, `/var/log/gotunnel/edge.log`). When set, GoTunnel rotates logs automatically. |
+| `max_size_mb` | `50` | Maximum size in MB before rotating the log file. |
+| `max_backups` | `5` | Maximum number of old rotated log files to keep. |
+| `max_age_days` | `14` | Maximum retention period in days for rotated files. |
+| `compress` | `false` *(or `true`)* | Gzip-compress rotated backup files. |
+
+### Switching Between `text` and `json` Logs
+
+Human-readable console output (`text`):
+
+```yaml
+logging:
+  level: "info"
+  format: "text"
+```
+
+Structured JSON with automatic file rotation (`json`):
+
+```yaml
+logging:
+  level: "info"
+  format: "json"
+  file: "/var/log/gotunnel/edge.log"
+  max_size_mb: 50
+  max_backups: 5
+  max_age_days: 14
+  compress: true
+```
+
+### What Healthy `INFO` Logs Look Like
+
+When Edge starts, it prints a single startup summary, one line per forward rule (even for 100-port ranges), and then transitions to `tunnel UP` as soon as Exit connects:
+
+```text
+INFO GoTunnel Edge started version=v0.1.1 commit=de2bdb7 mode=edge tunnel_addr=[::]:443 mux=smux outer_sni=www.cloudflare.com inner_sni=tunnel.internal grace_period=10s grace_queue_size=256 admin_socket=/run/gotunnel/edge.sock
+INFO listening forward rule: ssh (0.0.0.0:2222 -> 127.0.0.1:22)
+INFO listening forward rule: apps (0.0.0.0:20000-20099 -> 127.0.0.1:20000-20099, 100 ports)
+INFO waiting for Exit node to connect tunnel_addr=[::]:443
+INFO tunnel UP: Exit connected session_id=sess-1 healthy_sessions=1 remote_addr=203.0.113.10:51234 role=control
+INFO synced forward rules to Exit rule_count=2 total_ports=101
+```
+
+On Exit, a healthy startup and pool bring-up looks like:
+
+```text
+INFO GoTunnel Exit started version=v0.1.1 commit=de2bdb7 mode=exit server_addr=edge.example.com:443 pool_size=8 tls_engine=utls fingerprint=chrome mux=smux admin_socket=/run/gotunnel/exit.sock
+INFO connecting to Edge server_addr=edge.example.com:443 pool_target=8
+INFO tunnel UP: connected to Edge server_addr=edge.example.com:443 healthy=1/8
+INFO tunnel pool ready healthy=8/8 mux=smux tls_engine=utls
+INFO synced forward rules from Edge rule_count=2 total_ports=101
+```
+
+If Exit disconnects or Edge is temporarily unreachable, both sides emit clear `WARN` state transitions (`tunnel degraded` / `tunnel DOWN`) and rate-limited 15-second summaries instead of flooding your terminal with per-connection errors.
 
 ## Systemd Deployment
 
 ```bash
-sudo install -m 0755 gotunnel /usr/local/bin/gotunnel
 sudo mkdir -p /etc/gotunnel /var/log/gotunnel
 
 # On Edge

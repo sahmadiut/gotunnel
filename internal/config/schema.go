@@ -178,7 +178,7 @@ type ExitTLSConfig struct {
 	InnerSNI           string `yaml:"inner_sni"`
 	OuterSNI           string `yaml:"outer_sni"`
 	ECHConfigList      string `yaml:"ech_config_list"`
-	InsecureSkipVerify bool   `yaml:"insecure_skip_verify,omitempty"`
+	InsecureSkipVerify bool   `yaml:"insecure_skip_verify"`
 }
 
 // ExitAuthConfig configures Exit authentication secret.

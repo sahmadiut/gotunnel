@@ -1,0 +1,272 @@
+# GoTunnel
+
+[English (README.md)](README.md)
+
+**GoTunnel** یک تانل معکوس TCP تک‌فایل با پشتیبانی از ECH است که به زبان Go نوشته شده است. در این معماری، گره **Exit** (پشت NAT یا فایروال) از طریق TLS 1.3 همراه با Encrypted Client Hello (ECH) ایستا و شبیه‌سازی اثر انگشت مرورگر (uTLS) به گره عمومی **Edge** متصل می‌شود. این ساختار امکان فورواردینگ پرسرعت تک‌پورت و بازه پورت را با دو لایه استتار ضدپروب (Decoy) فراهم می‌کند.
+
+## نصب سریع (لینوکس)
+
+نصب آخرین نسخه منتشرشده (`linux/amd64` یا `linux/arm64`) در مسیر `/usr/local/bin/gotunnel`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sahmadiut/gotunnel/main/install.sh | bash
+```
+
+نصب یک نسخه مشخص یا نصب در مسیر دلخواه (بدون نیاز به `sudo`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sahmadiut/gotunnel/main/install.sh | VERSION=v0.1.0 INSTALL_DIR=$HOME/.local/bin bash
+```
+
+## معماری و ویژگی‌های کلیدی
+
+- **تک‌فایل اجرایی (`gotunnel`)**: شامل حالت‌های `edge`، `exit` و `run` (تشخیص خودکار حالت) به همراه دستورهای `init`، `token`، `status` و `version`.
+- **ECH ایستا (خارج از باند) و uTLS**: بدون نیاز به DNS برای ECH؛ پشتیبانی از موتور `utls` (با اثر انگشت‌های `chrome`، `firefox`، `safari` و `randomized`) و کتابخانه استاندارد `stdlib` در TLS 1.3.
+- **احراز هویت متقابل یک‌دوره‌ای (1-RTT EKM-HMAC)**: پیوند مستقیم احراز هویت به دست‌تکانی TLS 1.3 از طریق `ExportKeyingMaterial` (استاندارد RFC 5705) و محافظت در برابر حمله بازپخش با کش ۶۴بخشی محدود.
+- **مسیریابی استتاری دو مرحله‌ای (Two-Stage Decoy)**:
+  - **مرحله اول (لایه ۴ / TCP)**: درخواست‌های غیر-TLS یا فاقد ECH مستقیماً در لایه TCP به سرور هدف واقعی (`decoy.tls_addr`) هدایت می‌شوند.
+  - **مرحله دوم (پشتیبان بی‌صدای HTTP)**: اتصال‌هایی که ECH نامعتبر، SNI داخلی اشتباه یا HMAC نامعتبر دارند بدون نشت خطا و به‌صورت بی‌صدا به `decoy.http_upstream` بازپخش می‌شوند.
+- **استخر چنداتصالی و مالتی‌پلکسر پرسرعت**: پشتیبانی از `smux` نسخه ۲ (پیش‌فرض) و `h2` روی استخر اتصال‌های پایدار با بافرهای ۳۲ کیلوبایتی `sync.Pool` و سرآیند دودویی ۶ بایتی.
+- **پشتیبانی بومی از بازه پورت و PROXY Protocol v2**: فوروارد تک‌پورت، بازه یک‌به‌یک، بازه با نگاشت متفاوت (shifted)، تجمیع چندپورت به یک پورت (fan-in)، استثنا کردن پورت‌ها (`exclude_ports`)، بازنویسی مقصد در سمت Exit (`target_overrides`) و سرآیند PROXY Protocol v2.
+- **تاب‌آوری خودترمیم‌شونده**: صف رویدادمحور `GraceQueue` در سمت Edge، بازاتصال نمایی با جیتر کامل و ریست ۵ثانیه‌ای در سمت Exit، جابه‌جایی خودکار کانال کنترل، تخلیه ایمن (`Drain`) هنگام دریافت `SIGTERM`/`SIGINT` و پایش لحظه‌ای از طریق سوکت محلی (`gotunnel status`).
+
+## راه‌اندازی سریع
+
+### ۱. مقداردهی اولیه Edge
+
+این دستور کلیدهای ECH، گواهی TLS داخلی خودامضا (`inner.crt` و `inner.key`)، فایل `edge.yaml` و توکن اتصال (`GTK1.`) را تولید می‌کند:
+
+```bash
+gotunnel init edge \
+  --public-host edge.example.com \
+  --tunnel-port 443 \
+  --decoy-tls www.cloudflare.com:443 \
+  --outer-sni www.cloudflare.com \
+  --inner-sni tunnel.internal \
+  --forward 'ssh=0.0.0.0:2222->127.0.0.1:22' \
+  --forward-range 'apps=0.0.0.0:20000-20099->127.0.0.1:20000-20099' \
+  --out /etc/gotunnel/edge.yaml
+```
+
+> **نکته مهم درباره نقل‌قول در شل:** مقادیر `--forward` و `--forward-range` که شامل `->` هستند، همیشه باید درون تک‌کوتیشن (`'...'`) قرار بگیرند. در `bash` و `zsh`، اگر علامت `>` بدون کوتیشن نوشته شود، شل آن را به‌عنوان تغییر مسیر خروجی (output redirection) تفسیر می‌کند، آرگومان را برش می‌دهد و یک فایل خالی در پوشه جاری می‌سازد.
+
+برای بررسی محتوای توکن اتصال (کلید محرمانه به‌طور خودکار پوشانده می‌شود):
+
+```bash
+gotunnel token decode 'GTK1.<payload>'
+```
+
+### ۲. مقداردهی اولیه Exit با توکن اتصال
+
+```bash
+gotunnel init exit \
+  --token 'GTK1.<payload>' \
+  --pool-size 8 \
+  --fingerprint chrome \
+  --tls-engine utls \
+  --mux smux \
+  --out /etc/gotunnel/exit.yaml
+```
+
+دستور `gotunnel init exit` به‌طور پیش‌فرض مقدار `tls.insecure_skip_verify: true` را در فایل `exit.yaml` ثبت می‌کند تا Exit بدون نیاز به ویرایش دستی به گواهی خودامضای Edge متصل شود.
+
+### ۳. اجرای Edge و Exit
+
+```bash
+# روی سرور Edge
+gotunnel edge -c /etc/gotunnel/edge.yaml
+
+# روی سرور Exit
+gotunnel exit -c /etc/gotunnel/exit.yaml
+```
+
+### ۴. مشاهده وضعیت لحظه‌ای
+
+```bash
+# نمایش خلاصه (سلامت استخر، تاخیر کانال کنترل، آمار decoy و auth، صف GraceQueue و آمار قوانین)
+gotunnel status -s /run/gotunnel/edge.sock
+
+# نمایش جزئیات به تفکیک هر پورت فعال در بازه‌ها
+gotunnel status -s /run/gotunnel/edge.sock --verbose
+
+# خروجی JSON برای اسکریپت‌ها و ابزارهای پایش
+gotunnel status -s /run/gotunnel/edge.sock --json
+```
+
+## راهنمای پارامترها
+
+### پارامترهای Edge (`edge.yaml` و `init edge`)
+
+| پرچم CLI | کلید YAML | توضیح |
+| :--- | :--- | :--- |
+| `--public-host` | `listen.public_host` | آدرس IP عمومی یا دامنه سرور Edge. این مقدار در توکن `GTK1.` قرار می‌گیرد تا Exit مقصد اتصال را بداند. |
+| `--tunnel-port` | `listen.tunnel_addr` | پورت عمومی TCP که Edge روی آن منتظر اتصال‌های Exit می‌ماند (پیش‌فرض `443` روی `[::]:<port>`). |
+| `--outer-sni` | `tls.outer_sni` | نام دامنه بیرونی (SNI آشکار) در بسته ECH outer ClientHello که روی شبکه دیده می‌شود (مثلاً `www.cloudflare.com` یا دامنه استتاری شما). در صورت تنظیم نشدن، برابر `--public-host` قرار می‌گیرد. |
+| `--inner-sni` | `tls.inner_sni` | نام دامنه درونی و رمزنگاری‌شده در ECH inner ClientHello (پیش‌فرض `tunnel.internal`). این مقدار برای ناظران میانی قابل مشاهده نیست و با گواهی داخلی Edge تطبیق داده می‌شود. |
+| `--decoy-tls` | `decoy.tls_addr` | **استتار مرحله اول (لایه ۴)** با قالب `host:port`. پروب‌های غیر-TLS یا فاقد ECH به‌طور مستقیم در لایه TCP به این سرور TLS منتقل می‌شوند. اگر وب‌سرور محلی ندارید، می‌توانید آن را به یک میزبان واقعی HTTPS هماهنگ با `outer_sni` (مانند `www.cloudflare.com:443`) هدایت کنید. |
+| `--decoy-http` | `decoy.http_upstream` | **استتار مرحله دوم (لایه ۷)** با قالب `http://host:port`. اتصال‌هایی که رمزگشایی ECH، بررسی `inner_sni` یا احراز هویت HMAC آن‌ها ناموفق باشد، بدون برگرداندن خطا به این سرور HTTP هدایت می‌شوند. اگر فقط مرحله اول مدنظر است، این گزینه اختیاری است. |
+| `--forward` | `forwards[]` | قانون فوروارد تک‌پورت (تکرارپذیر): `'name=listen_ip:port->target_host:port'`. |
+| `--forward-range` | `forwards[]` | قانون فوروارد بازه پورت (تکرارپذیر): `'name=listen_ip:start-end->target_host:start-end'`، حالت یک‌به‌یک `'name=listen_ip:start-end->target_host'` یا حالت تجمیع `'name=listen_ip:start-end->target_host:port'`. |
+
+### الگوهای تعریف قوانین فوروارد (`forwards[]`)
+
+```yaml
+forwards:
+  # ۱. تک‌پورت
+  - name: "ssh"
+    listen: "0.0.0.0:2222"
+    target: "127.0.0.1:22"
+
+  # ۲. بازه پیوسته یک‌به‌یک با حذف چند پورت خاص
+  - name: "app-range-100"
+    listen_ip: "0.0.0.0"
+    listen_range: "20000-20099"
+    target_host: "127.0.0.1"
+    target_range: "20000-20099"
+    exclude_ports: [20013, 20042]
+
+  # ۳. بازه با نگاشت متفاوت همراه با PROXY Protocol v2 (انتقال IP واقعی کاربر به سرویس مقصد)
+  - name: "shifted-services"
+    listen_ip: "0.0.0.0"
+    listen_range: "30000-30049"
+    target_host: "127.0.0.1"
+    target_range: "10000-10049"
+    proxy_protocol: true
+
+  # ۴. تجمیع چندپورت به یک پورت (fan-in)
+  - name: "ingress-fan-in"
+    listen_ip: "0.0.0.0"
+    listen_range: "40000-40019"
+    target_host: "127.0.0.1"
+    target_range: "8080"
+```
+
+- **`exclude_ports`**: پورت‌های مشخصی را از یک `listen_range` کنار می‌گذارد بدون آنکه نیاز به شکستن قانون باشد.
+- **`proxy_protocol: true`**: پیش از ارسال داده‌های برنامه، یک سرآیند دودویی **PROXY Protocol v2** شامل IP و پورت اصلی کاربر اضافه می‌کند (سرویس مقصد باید از PROXY Protocol v2 پشتیبانی کند).
+
+### پارامترهای Exit (`exit.yaml` و `init exit`)
+
+| پرچم CLI | کلید YAML | توضیح |
+| :--- | :--- | :--- |
+| `--pool-size` | `pool.size` | تعداد اتصال‌های مالتی‌پلکس‌شده پایدار به سرور Edge. بازه‌های پیشنهادی: **`۴ تا ۶`** برای مصرف سبک و شخصی، **`۸ تا ۱۲`** برای سرورهای شلوغ و چندکاربره، و **`۱۲ تا ۱۶`** برای ترافیک سنگین یا لینک‌های با تاخیر بالا. |
+| `--mux` | `pool.mux` | موتور مالتی‌پلکسر: **`smux`** (پیش‌فرض؛ کمترین سربار، سرعت بالا و keepalive داخلی) یا **`h2`** (قالب HTTP/2؛ مناسب زمانی که تجهیزات میانی ترافیک غیر-HTTP/2 را محدود می‌کنند). این مقدار باید با `pool.mux` در Edge یکسان باشد. |
+| `--tls-engine` | `tls.engine` | **`utls`** (پیش‌فرض؛ شبیه‌سازی اثر انگشت TLS مرورگرها) یا **`stdlib`** (TLS 1.3 استاندارد Go؛ جایگزین ساده‌تر در صورت بروز ناسازگاری با یک اثر انگشت خاص). |
+| `--fingerprint` | `tls.fingerprint` | اثر انگشت مرورگر هنگام استفاده از `tls.engine: utls`: یکی از مقادیر `chrome` (پیش‌فرض)، `firefox`، `safari` یا `randomized`. |
+| *(تنظیم خودکار)* | `tls.insecure_skip_verify` | در خروجی `gotunnel init exit` به‌طور پیش‌فرض `true` است؛ زیرا `gotunnel init edge` یک گواهی خودامضا برای `inner_sni` می‌سازد. **چرا این تنظیم امن است؟** اصالت طرفین همچنان از طریق کلیدهای ایستای ECH و احراز هویت متقابل HMAC-SHA256 متصل به EKM (استاندارد RFC 5705) با کلید محرمانه مشترک تضمین می‌شود و مهاجم بدون دانستن کلید مشترک نمی‌تواند نشست برقرار کند. تنها در صورتی این گزینه را `false` کنید که برای `inner_sni` گواهی معتبر صادرشده از یک CA نصب کرده باشید. |
+
+### پارامترهای تاب‌آوری (`resilience` در Edge و Exit)
+
+| کلید YAML | مقدار پیش‌فرض | توضیح |
+| :--- | :--- | :--- |
+| `grace_period` | `10s` *(Edge)* | مدت‌زمانی که Edge اتصال‌های ورودی جدید را هنگام قطع موقت Exit در صف `GraceQueue` نگه می‌دارد تا پیش از رد کردن آن‌ها فرصت بازاتصال فراهم شود. |
+| `grace_queue_size` | `256` *(Edge)* | حداکثر تعداد اتصال‌های ورودی منتظر در صف هنگام قطع موقت تانل. |
+| `tcp_user_timeout` | `30s` | تنظیم `TCP_USER_TIMEOUT` در لینوکس برای تشخیص سریع سوکت‌های قطع‌شده یا بی‌ پاسخ. |
+| `tcp_keepalive_idle` / `interval` / `count` | `15s` / `5s` / `3` | بسته‌های keepalive در سطح سیستم‌عامل برای جلوگیری از قطع اتصال‌های بیکار توسط NAT و فایروال. |
+| `smux_keepalive_interval` / `timeout` | `10s` / `30s` | بازه ارسال پینگ مالتی‌پلکسر و مهلت تشخیص نشست مرده. |
+| `heartbeat_interval` / `timeout` | `5s` / `15s` | بازه ضربان کانال کنترل و مهلت جابه‌جایی خودکار به نشست سالم دیگر. |
+
+برای مشاهده نمونه کامل و مستندشده پیکربندی، فایل‌های `configs/edge.example.yaml` و `configs/exit.example.yaml` را ببینید.
+
+## ثبت لاگ (Logging)
+
+GoTunnel از لاگ ساختاریافته (`log/slog`) و چرخش خودکار فایل لاگ از طریق `lumberjack` پشتیبانی می‌کند.
+
+### تنظیمات بخش `logging`
+
+| کلید | مقادیر / پیش‌فرض | توضیح |
+| :--- | :--- | :--- |
+| `level` | `debug`، `info` *(پیش‌فرض)*، `warn`، `error` | حداقل سطح ثبت لاگ. برای استفاده عادی `info` مناسب است و برای بررسی خطاهای دقیق اتصال یا استریم می‌توان از `debug` استفاده کرد. |
+| `format` | `json` *(پیش‌فرض)*، `text` | قالب `json` برای ابزارهای جمع‌آوری لاگ (`journald`، Loki، ELK) و قالب `text` برای خوانایی سریع در ترمینال. |
+| `file` | `""` *(خروجی `stderr`)* | مسیر اختیاری فایل لاگ (مثلاً `/var/log/gotunnel/edge.log`). با تعیین این مسیر، چرخش خودکار فعال می‌شود. |
+| `max_size_mb` | `50` | حداکثر حجم فایل لاگ (بر حسب مگابایت) پیش از چرخش. |
+| `max_backups` | `5` | حداکثر تعداد فایل‌های آرشیو قدیمی که نگهداری می‌شوند. |
+| `max_age_days` | `14` | حداکثر مدت نگهداری فایل‌های چرخش‌یافته بر حسب روز. |
+| `compress` | `false` *(یا `true`)* | فشرده‌سازی فایل‌های قدیمی با gzip. |
+
+### تغییر قالب لاگ بین `text` و `json`
+
+خروجی خوانا برای ترمینال (`text`):
+
+```yaml
+logging:
+  level: "info"
+  format: "text"
+```
+
+خروجی JSON همراه با چرخش خودکار فایل:
+
+```yaml
+logging:
+  level: "info"
+  format: "json"
+  file: "/var/log/gotunnel/edge.log"
+  max_size_mb: 50
+  max_backups: 5
+  max_age_days: 14
+  compress: true
+```
+
+### نمونه لاگ‌های سالم در سطح `INFO`
+
+در سمت Edge، هنگام شروع یک خلاصه پیکربندی، یک خط به ازای هر قانون فوروارد (حتی برای بازه‌های ۱۰۰پورتی) و پس از اتصال Exit پیام `tunnel UP` ثبت می‌شود:
+
+```text
+INFO GoTunnel Edge started version=v0.1.1 commit=de2bdb7 mode=edge tunnel_addr=[::]:443 mux=smux outer_sni=www.cloudflare.com inner_sni=tunnel.internal grace_period=10s grace_queue_size=256 admin_socket=/run/gotunnel/edge.sock
+INFO listening forward rule: ssh (0.0.0.0:2222 -> 127.0.0.1:22)
+INFO listening forward rule: apps (0.0.0.0:20000-20099 -> 127.0.0.1:20000-20099, 100 ports)
+INFO waiting for Exit node to connect tunnel_addr=[::]:443
+INFO tunnel UP: Exit connected session_id=sess-1 healthy_sessions=1 remote_addr=203.0.113.10:51234 role=control
+INFO synced forward rules to Exit rule_count=2 total_ports=101
+```
+
+در سمت Exit، راه‌اندازی سالم و آماده شدن کامل استخر به شکل زیر دیده می‌شود:
+
+```text
+INFO GoTunnel Exit started version=v0.1.1 commit=de2bdb7 mode=exit server_addr=edge.example.com:443 pool_size=8 tls_engine=utls fingerprint=chrome mux=smux admin_socket=/run/gotunnel/exit.sock
+INFO connecting to Edge server_addr=edge.example.com:443 pool_target=8
+INFO tunnel UP: connected to Edge server_addr=edge.example.com:443 healthy=1/8
+INFO tunnel pool ready healthy=8/8 mux=smux tls_engine=utls
+INFO synced forward rules from Edge rule_count=2 total_ports=101
+```
+
+در صورت قطع موقت اتصال یا در دسترس نبودن Edge، هر دو سمت تغییر وضعیت را با سطح `WARN` (مانند `tunnel degraded` و `tunnel DOWN`) و به‌صورت خلاصه‌های ۱۵ثانیه‌ای با محدودیت نرخ ثبت می‌کنند تا ترمینال با خطاهای تکراری پر نشود.
+
+## اجرا با Systemd
+
+```bash
+sudo mkdir -p /etc/gotunnel /var/log/gotunnel
+
+# روی سرور Edge
+sudo cp deploy/gotunnel-edge.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now gotunnel-edge
+
+# روی سرور Exit
+sudo cp deploy/gotunnel-exit.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now gotunnel-exit
+```
+
+## عیب‌یابی سریع
+
+- **خطای `invalid --forward ... expected format name=listen->target`**: مقدار `--forward` یا `--forward-range` را داخل تک‌کوتیشن (`'...'`) قرار دهید تا `>` توسط شل تفسیر نشود.
+- **خطای `x509: certificate signed by unknown authority` در Exit**: مطمئن شوید زیر بخش `tls:` در `exit.yaml` گزینه `insecure_skip_verify: true` تنظیم شده باشد (در نسخه‌های جدید `gotunnel init exit` این مقدار به‌طور خودکار ثبت می‌شود).
+- **عدم اتصال Exit به Edge**: باز بودن `tunnel_port` در فایروال Edge، یکسان بودن `pool.mux` در هر دو سمت و همگام بودن ساعت سرورها (حداکثر اختلاف مجاز پیش‌فرض ۳۰ ثانیه) را بررسی کنید.
+- **پایش دقیق‌تر خطاها**: مقدار `logging.level` را موقتاً روی `debug` بگذارید و خروجی `gotunnel status -s /run/gotunnel/edge.sock --verbose` را بررسی کنید.
+
+## ساخت از کد منبع و انتشار نسخه در GitHub
+
+```bash
+make lint        # بررسی gofmt و go vet
+make test        # اجرای تست‌ها با go test -race -count=1 ./...
+make build       # ساخت باینری ایستا با CGO_ENABLED=0
+make cross-build # ساخت باینری‌های linux/amd64 و linux/arm64 در پوشه dist/
+```
+
+برای انتشار خودکار نسخه لینوکس از طریق `.github/workflows/release.yml`:
+
+```bash
+git push origin main
+git tag -a v0.1.0 -m "Release v0.1.0"
+git push origin v0.1.0
+```
