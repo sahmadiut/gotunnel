@@ -20,7 +20,7 @@ auth:
   secret: "<replace-with-64-char-hex-secret>"
 
 pool:
-  size: 8
+  size: 12
   mux: "smux" # smux v2
   prewarm: true
   dial_timeout: "10s"

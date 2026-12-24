@@ -139,7 +139,7 @@ func (c *EdgeConfig) ApplyDefaults() {
 		c.Pool.MinConnections = 1
 	}
 	if c.Pool.MaxConnections == 0 {
-		c.Pool.MaxConnections = 32
+		c.Pool.MaxConnections = 24
 	}
 	applyResilienceDefaults(&c.Resilience, true)
 	if c.Performance.CopyBufferSize == 0 {
@@ -184,7 +184,7 @@ func (c *ExitConfig) ApplyDefaults() {
 		c.TLS.Fingerprint = "chrome"
 	}
 	if c.Pool.Size == 0 {
-		c.Pool.Size = 4
+		c.Pool.Size = 12
 	}
 	if strings.TrimSpace(c.Pool.Mux) == "" {
 		c.Pool.Mux = MuxSmux

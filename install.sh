@@ -5,6 +5,7 @@ REPO="${REPO:-sahmadiut/gotunnel}"
 INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
 VERSION="${VERSION:-}"
 LOCAL_FILE="${LOCAL_FILE:-}"
+RUN_TUNE=0
 DOWNLOAD_BASE_URL="${DOWNLOAD_BASE_URL:-https://github.com/${REPO}/releases/download}"
 
 err() {
@@ -24,8 +25,12 @@ while [ "$#" -gt 0 ]; do
 			LOCAL_FILE="${1#*=}"
 			shift
 			;;
+		--tune)
+			RUN_TUNE=1
+			shift
+			;;
 		--help|-h)
-			printf 'Usage: install.sh [--file /path/to/gotunnel_<version>_linux_<arch>.tar.gz]\n'
+			printf 'Usage: install.sh [--file /path/to/gotunnel_<version>_linux_<arch>.tar.gz] [--tune]\n'
 			exit 0
 			;;
 		*)
@@ -165,4 +170,17 @@ if [ -n "${VERSION}" ]; then
 	printf 'GoTunnel %s installed successfully to %s/gotunnel\n' "${VERSION}" "${INSTALL_DIR}"
 else
 	printf 'GoTunnel installed successfully to %s/gotunnel\n' "${INSTALL_DIR}"
+fi
+
+if [ "${RUN_TUNE}" -eq 1 ]; then
+	printf 'Applying Linux TCP tuning (BBR + FQ + high-BDP sysctls)...\n'
+	if [ "$(id -u)" -ne 0 ]; then
+		if command -v sudo >/dev/null 2>&1; then
+			sudo "${INSTALL_DIR}/gotunnel" tune
+		else
+			err "--tune requires root privileges and sudo is not available"
+		fi
+	else
+		"${INSTALL_DIR}/gotunnel" tune
+	fi
 fi

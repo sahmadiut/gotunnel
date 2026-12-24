@@ -12,6 +12,12 @@ Install the latest release (`linux/amd64` or `linux/arm64`) to `/usr/local/bin/g
 curl -fsSL https://raw.githubusercontent.com/sahmadiut/gotunnel/main/install.sh | bash
 ```
 
+Install and automatically apply recommended Linux TCP tuning (BBR + FQ + 16 MiB socket buffers):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sahmadiut/gotunnel/main/install.sh | bash -s -- --tune
+```
+
 Install a specific version or into a custom directory (no `sudo` required):
 
 ```bash
@@ -85,7 +91,7 @@ gotunnel token decode 'GTK1.<payload>'
 ```bash
 gotunnel init exit \
   --token 'GTK1.<payload>' \
-  --pool-size 8 \
+  --pool-size 12 \
   --fingerprint chrome \
   --tls-engine utls \
   --out /etc/gotunnel/exit.yaml
@@ -125,6 +131,21 @@ gotunnel ping edge-2087 --all-sessions
 
 # Verify upstream target TCP reachability via Exit
 gotunnel ping edge-2087 --targets
+```
+
+### 5. Linux Kernel TCP Tuning (`gotunnel tune`)
+
+GoTunnel never mutates kernel settings automatically on daemon startup. To enable BBR congestion control, FQ pacing, 16 MiB socket buffers, MTU probing, and disable slow-start after idle on Linux (recommended on both Edge and Exit):
+
+```bash
+# Apply reversible sysctl tuning (/etc/sysctl.d/99-gotunnel.conf)
+sudo gotunnel tune
+
+# Read-only check of current TCP sysctl settings and ulimit -n
+gotunnel tune --check
+
+# Revert by removing GoTunnel's sysctl/module drop-ins and reloading sysctl --system
+sudo gotunnel tune --revert
 ```
 
 ## Parameter Reference
@@ -183,7 +204,7 @@ forwards:
 
 | CLI Flag | YAML Key | Description |
 | :--- | :--- | :--- |
-| `--pool-size` | `pool.size` | Number of persistent multiplexed tunnel connections kept open to Edge (slot 0 dials immediately; remaining slots stagger by 100–500 ms). Recommended ranges: **`4–6`** for light/personal traffic, **`8–12`** for medium or busy multi-user servers, **`12–16`** for heavy throughput or high-latency links. |
+| `--pool-size` | `pool.size` | Number of persistent multiplexed tunnel connections kept open to Edge (default **`12`**; Edge defaults to `pool.max_connections: 24` for 2× rotation headroom; slot 0 dials immediately and remaining slots stagger by 100–500 ms). Recommended ranges: **`4–6`** for light/personal traffic, **`8–12`** for medium or busy multi-user servers, **`12–16`** for heavy throughput or high-latency links. |
 | `--mux` | `pool.mux` | Stream multiplexer engine: **`smux`** (smux v2; 8 MiB receive window, 1 MiB stream window, 32 KiB max frame size). |
 | *(config)* | `pool.rotation_min_age` / `rotation_max_age` | Graceful background connection rotation window (defaults `20m`–`60m`; set both to `0s` to disable). Dials a fresh replacement first and drains the old session without interrupting active streams. |
 | `--tls-engine` | `tls.engine` | **`utls`** (default; mimics real browser TLS fingerprints) or **`stdlib`** (Go standard library TLS 1.3; simpler fallback if a specific uTLS fingerprint ever has compatibility issues). |

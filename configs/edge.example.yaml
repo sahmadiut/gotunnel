@@ -64,7 +64,7 @@ forwards:
 pool:
   mux: "smux" # smux v2
   min_connections: 2
-  max_connections: 16
+  max_connections: 24
 
 resilience:
   tcp_user_timeout: "30s"

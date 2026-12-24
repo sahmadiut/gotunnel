@@ -35,6 +35,7 @@ func NewRootCmd() *cobra.Command {
 		newStatusCmd(opts),
 		newPingCmd(opts),
 		newServiceCmd(opts),
+		newTuneCmd(),
 	)
 
 	return root

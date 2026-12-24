@@ -178,3 +178,17 @@ auth:
 		})
 	}
 }
+
+func TestPoolDefaults(t *testing.T) {
+	var edgeCfg EdgeConfig
+	edgeCfg.ApplyDefaults()
+	if edgeCfg.Pool.MaxConnections != 24 {
+		t.Fatalf("EdgeConfig default Pool.MaxConnections = %d, want 24", edgeCfg.Pool.MaxConnections)
+	}
+
+	var exitCfg ExitConfig
+	exitCfg.ApplyDefaults()
+	if exitCfg.Pool.Size != 12 {
+		t.Fatalf("ExitConfig default Pool.Size = %d, want 12", exitCfg.Pool.Size)
+	}
+}
