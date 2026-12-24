@@ -305,6 +305,27 @@ func applyLoggingDefaults(l *LoggingConfig) {
 	}
 }
 
+// ExpandPorts parses any shorthand entries in c.Ports, appends them to c.Forwards with
+// deterministic unique names, and clears c.Ports so repeated calls are idempotent.
+func (c *EdgeConfig) ExpandPorts() error {
+	if len(c.Ports) == 0 {
+		return nil
+	}
+	existing := make(map[string]struct{}, len(c.Forwards))
+	for _, f := range c.Forwards {
+		if name := strings.TrimSpace(f.Name); name != "" {
+			existing[name] = struct{}{}
+		}
+	}
+	parsed, err := ParsePortShorthands(c.Ports, existing)
+	if err != nil {
+		return err
+	}
+	c.Forwards = append(c.Forwards, parsed...)
+	c.Ports = nil
+	return nil
+}
+
 // Validate checks all EdgeConfig fields, enums, bounds, and forwarding rules.
 func (c *EdgeConfig) Validate() error {
 	if strings.ToLower(strings.TrimSpace(c.Mode)) != ModeEdge {
@@ -344,6 +365,9 @@ func (c *EdgeConfig) Validate() error {
 		return errors.New("performance.max_total_listeners must be positive")
 	}
 	if err := validateLogging(c.Logging); err != nil {
+		return err
+	}
+	if err := c.ExpandPorts(); err != nil {
 		return err
 	}
 	if _, err := ParseAndValidateForwards(c.Forwards, c.Performance.MaxTotalListeners); err != nil {

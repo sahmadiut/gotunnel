@@ -81,6 +81,7 @@ type EdgeConfig struct {
 	TLS         EdgeTLSConfig         `yaml:"tls"`
 	Auth        EdgeAuthConfig        `yaml:"auth"`
 	Decoy       DecoyConfig           `yaml:"decoy"`
+	Ports       []string              `yaml:"ports,omitempty"`
 	Forwards    []ForwardRuleConfig   `yaml:"forwards"`
 	Pool        EdgePoolConfig        `yaml:"pool"`
 	Resilience  ResilienceConfig      `yaml:"resilience"`

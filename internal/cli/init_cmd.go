@@ -50,6 +50,7 @@ func newInitEdgeCmd() *cobra.Command {
 		decoyHTTP     string
 		outerSNI      string
 		innerSNI      string
+		ports         []string
 		forwards      []string
 		forwardRanges []string
 		outPath       string
@@ -88,6 +89,7 @@ func newInitEdgeCmd() *cobra.Command {
 				DecoyHTTP:        decoyHTTP,
 				OuterSNI:         outerSNI,
 				InnerSNI:         innerSNI,
+				Ports:            ports,
 				Forwards:         forwards,
 				ForwardRanges:    forwardRanges,
 				ECHGenerator:     gtcrypto.RealECHGenerator{},
@@ -121,7 +123,7 @@ func newInitEdgeCmd() *cobra.Command {
 			fmt.Fprintf(out, "Public Host: %s\n", cfg.Listen.PublicHost)
 			fmt.Fprintf(out, "Edge configuration written to %s\n", resolvedOut)
 			fmt.Fprintf(out, "Inner TLS cert/key written to %s and %s\n", certPath, keyPath)
-			if len(forwards) == 0 && len(forwardRanges) == 0 && tunnelPort == 443 {
+			if len(ports) == 0 && len(forwards) == 0 && len(forwardRanges) == 0 && tunnelPort == 443 {
 				fmt.Fprintf(out, "Warning: --tunnel-port is 443 and the default forward rule also listens on 0.0.0.0:443; use a different --tunnel-port (e.g. --tunnel-port 2087) or custom --forward port.\n")
 			}
 			fmt.Fprintf(out, "Join Token: %s\n", token)
@@ -149,7 +151,8 @@ func newInitEdgeCmd() *cobra.Command {
 	cmd.Flags().StringVar(&decoyHTTP, "decoy-http", "", "Stage 2 HTTP reverse-proxy decoy upstream URL")
 	cmd.Flags().StringVar(&outerSNI, "outer-sni", config.DefaultOuterSNI, "outer ECH SNI")
 	cmd.Flags().StringVar(&innerSNI, "inner-sni", "tunnel.internal", "inner ECH SNI")
-	cmd.Flags().StringArrayVar(&forwards, "forward", nil, "single-port forward rule (repeatable): 'name=listen->target'")
+	cmd.Flags().StringArrayVarP(&ports, "ports", "p", nil, "port shorthand rules (repeatable, comma-separated): e.g. 443,8443,2222:22,20000-20099")
+	cmd.Flags().StringArrayVar(&forwards, "forward", nil, "single-port forward rule (repeatable): 'name=listen->target' or shorthand like 8443,443")
 	cmd.Flags().StringArrayVar(&forwardRanges, "forward-range", nil, "port-range forward rule (repeatable): 'name=ip:start-end->host:start-end'")
 	cmd.Flags().StringVarP(&outPath, "out", "o", "", "output YAML file path (defaults to /etc/gotunnel/<instance>.yaml)")
 	cmd.Flags().BoolVar(&force, "force", false, "overwrite existing config, cert, or key files")

@@ -59,6 +59,7 @@ type EdgeInitOptions struct {
 	DecoyHTTP        string
 	OuterSNI         string
 	InnerSNI         string
+	Ports            []string
 	Forwards         []string
 	ForwardRanges    []string
 	ECHGenerator     ECHKeyGenerator
@@ -123,19 +124,43 @@ func BuildEdgeConfig(opts EdgeInitOptions) (*EdgeConfig, string, error) {
 		return nil, "", fmt.Errorf("generate ECH material: %w", err)
 	}
 
-	forwards := make([]ForwardRuleConfig, 0, len(opts.Forwards)+len(opts.ForwardRanges))
+	forwards := make([]ForwardRuleConfig, 0, len(opts.Ports)+len(opts.Forwards)+len(opts.ForwardRanges))
+	usedNames := make(map[string]struct{})
+	if len(opts.Ports) > 0 {
+		shortRules, err := ParsePortShorthands(opts.Ports, usedNames)
+		if err != nil {
+			return nil, "", fmt.Errorf("invalid --ports: %w", err)
+		}
+		for _, r := range shortRules {
+			usedNames[r.Name] = struct{}{}
+			forwards = append(forwards, r)
+		}
+	}
 	for _, spec := range opts.Forwards {
-		rule, err := ParseForwardFlag(spec)
+		if strings.Contains(spec, "->") {
+			rule, err := ParseForwardFlag(spec)
+			if err != nil {
+				return nil, "", fmt.Errorf("invalid --forward %q: %w", spec, err)
+			}
+			usedNames[rule.Name] = struct{}{}
+			forwards = append(forwards, rule)
+			continue
+		}
+		shortRules, err := ParsePortShorthands([]string{spec}, usedNames)
 		if err != nil {
 			return nil, "", fmt.Errorf("invalid --forward %q: %w", spec, err)
 		}
-		forwards = append(forwards, rule)
+		for _, r := range shortRules {
+			usedNames[r.Name] = struct{}{}
+			forwards = append(forwards, r)
+		}
 	}
 	for _, spec := range opts.ForwardRanges {
 		rule, err := ParseForwardRangeFlag(spec)
 		if err != nil {
 			return nil, "", fmt.Errorf("invalid --forward-range %q: %w", spec, err)
 		}
+		usedNames[rule.Name] = struct{}{}
 		forwards = append(forwards, rule)
 	}
 	if len(forwards) == 0 {
