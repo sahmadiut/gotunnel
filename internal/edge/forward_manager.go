@@ -278,6 +278,24 @@ func (fm *ForwardManager) Close() {
 	fm.reporterWg.Wait()
 }
 
+// ByteTotals returns current cumulative RX/TX byte counters for all configured rules.
+func (fm *ForwardManager) ByteTotals() []admin.RuleByteTotals {
+	out := make([]admin.RuleByteTotals, 0, len(fm.rules))
+	for _, r := range fm.rules {
+		var rx, tx int64
+		if rm := fm.ruleMetrics[r.RuleID]; rm != nil {
+			rx = rm.RxBytes.Load()
+			tx = rm.TxBytes.Load()
+		}
+		out = append(out, admin.RuleByteTotals{
+			Name:    r.Name,
+			RXBytes: rx,
+			TXBytes: tx,
+		})
+	}
+	return out
+}
+
 // RuleStats returns the atomic metrics struct for a rule ID (or nil if unknown).
 func (fm *ForwardManager) RuleStats(ruleID uint16) *RuleMetrics {
 	return fm.ruleMetrics[ruleID]
@@ -426,15 +444,21 @@ func (fm *ForwardManager) handleUserConn(ctx context.Context, rule config.Resolv
 		defer pm.ActiveStreams.Add(-1)
 	}
 
-	tx, rx, _ := relay.Relay(ctx, userConn, stream, fm.cfg.Performance.CopyBufferSize)
+	var txCounters, rxCounters []*atomic.Int64
 	if rm != nil {
-		rm.TxBytes.Add(tx)
-		rm.RxBytes.Add(rx)
+		txCounters = append(txCounters, &rm.TxBytes)
+		rxCounters = append(rxCounters, &rm.RxBytes)
 	}
 	if pm != nil {
-		pm.TxBytes.Add(tx)
-		pm.RxBytes.Add(rx)
+		txCounters = append(txCounters, &pm.TxBytes)
+		rxCounters = append(rxCounters, &pm.RxBytes)
 	}
+	_, _, _ = relay.RelayWithOptions(ctx, userConn, stream, relay.RelayOptions{
+		BufSize:          fm.cfg.Performance.CopyBufferSize,
+		HalfCloseTimeout: relay.DefaultHalfCloseTimeout,
+		TXCounters:       txCounters,
+		RXCounters:       rxCounters,
+	})
 }
 
 func remoteIPOnly(addr net.Addr) string {

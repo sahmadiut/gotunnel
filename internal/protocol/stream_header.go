@@ -14,6 +14,8 @@ const (
 
 	// FlagProxyProtocolV2 indicates a PROXY protocol v2 header immediately follows the 6-byte StreamHeader.
 	FlagProxyProtocolV2 byte = 1 << 0
+	// FlagEchoProbe marks a lightweight data-path echo probe stream carrying an 8-byte probe_id.
+	FlagEchoProbe byte = 1 << 1
 )
 
 // StreamHeader is the 6-byte binary header sent at the start of every Edge->Exit data stream:
@@ -29,6 +31,11 @@ type StreamHeader struct {
 // HasProxyProtocolV2 reports whether FlagProxyProtocolV2 is set.
 func (h StreamHeader) HasProxyProtocolV2() bool {
 	return h.Flags&FlagProxyProtocolV2 != 0
+}
+
+// IsEchoProbe reports whether FlagEchoProbe is set.
+func (h StreamHeader) IsEchoProbe() bool {
+	return h.Flags&FlagEchoProbe != 0
 }
 
 // WriteStreamHeader encodes h into exactly 6 bytes and writes it to w.
@@ -71,4 +78,46 @@ func ReadStreamHeader(r io.Reader) (StreamHeader, error) {
 		PortOffset: binary.BigEndian.Uint16(buf[3:5]),
 		Flags:      buf[5],
 	}, nil
+}
+
+// WriteEchoProbe writes a FlagEchoProbe StreamHeader followed by an 8-byte big-endian probeID.
+func WriteEchoProbe(w io.Writer, probeID uint64) error {
+	var buf [StreamHeaderLen + 8]byte
+	buf[0] = StreamHeaderVersion
+	buf[5] = FlagEchoProbe
+	binary.BigEndian.PutUint64(buf[StreamHeaderLen:], probeID)
+
+	total := 0
+	for total < len(buf) {
+		n, err := w.Write(buf[total:])
+		total += n
+		if err != nil {
+			return fmt.Errorf("write echo probe: %w", err)
+		}
+	}
+	return nil
+}
+
+// ReadEchoID reads an 8-byte big-endian probe ID.
+func ReadEchoID(r io.Reader) (uint64, error) {
+	var buf [8]byte
+	if _, err := io.ReadFull(r, buf[:]); err != nil {
+		return 0, fmt.Errorf("read echo probe id: %w", err)
+	}
+	return binary.BigEndian.Uint64(buf[:]), nil
+}
+
+// WriteEchoID writes an 8-byte big-endian probe ID.
+func WriteEchoID(w io.Writer, probeID uint64) error {
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], probeID)
+	total := 0
+	for total < len(buf) {
+		n, err := w.Write(buf[total:])
+		total += n
+		if err != nil {
+			return fmt.Errorf("write echo probe id: %w", err)
+		}
+	}
+	return nil
 }

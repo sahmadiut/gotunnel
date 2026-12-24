@@ -93,7 +93,9 @@ func TestAdminServer_StatusCompactVerboseJSONAndCleanup(t *testing.T) {
 		"14.2 ms",
 		"stage1_hits=3",
 		"flushed=5",
-		"app-range-100 [20000-20099]: 100 ports | 12 active | RX 4.0 MiB / TX 2.0 MiB",
+		"app-range-100",
+		"20000-20099",
+		"4.0 MiB / 2.0 MiB",
 	} {
 		if !strings.Contains(compactOut, want) {
 			t.Fatalf("compact output missing %q:\n%s", want, compactOut)

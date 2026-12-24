@@ -21,6 +21,8 @@ import (
 	"github.com/sahmadiut/gotunnel/internal/transport"
 )
 
+const maxConcurrentTargetChecks = 8
+
 type ruleMetrics struct {
 	activeStreams atomic.Int64
 	txBytes       atomic.Int64
@@ -167,8 +169,28 @@ func (f *Forwarder) WaitActiveStreams(timeout time.Duration) bool {
 	}
 }
 
+// ByteTotals returns cumulative per-rule RX/TX byte counters for the live RateSampler.
+func (f *Forwarder) ByteTotals() []admin.RuleByteTotals {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	out := make([]admin.RuleByteTotals, 0, len(f.rules))
+	for _, r := range f.rules {
+		out = append(out, admin.RuleByteTotals{
+			Name:    r.descriptor.Name,
+			RXBytes: r.metrics.rxBytes.Load(),
+			TXBytes: r.metrics.txBytes.Load(),
+		})
+	}
+	return out
+}
+
 // RuleStatuses builds admin.RuleStatus snapshots for Exit's AdminServer.
 func (f *Forwarder) RuleStatuses(verbose bool) []admin.RuleStatus {
+	return f.RuleStatusesWithRates(verbose, admin.RateSnapshot{})
+}
+
+// RuleStatusesWithRates builds admin.RuleStatus snapshots populated with live per-rule throughput rates.
+func (f *Forwarder) RuleStatusesWithRates(verbose bool, rates admin.RateSnapshot) []admin.RuleStatus {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 
@@ -192,6 +214,11 @@ func (f *Forwarder) RuleStatuses(verbose bool) []admin.RuleStatus {
 			targetSpec = fmt.Sprintf("%s:%d-%d", r.targetHost, r.targetStart, r.targetEnd)
 		}
 
+		var rxBps, txBps float64
+		if pair, ok := rates.PerRule[r.descriptor.Name]; ok {
+			rxBps, txBps = pair[0], pair[1]
+		}
+
 		rs := admin.RuleStatus{
 			Name:          r.descriptor.Name,
 			ListenSpec:    listenSpec,
@@ -200,6 +227,8 @@ func (f *Forwarder) RuleStatuses(verbose bool) []admin.RuleStatus {
 			ActiveStreams: r.metrics.activeStreams.Load(),
 			RXBytes:       r.metrics.rxBytes.Load(),
 			TXBytes:       r.metrics.txBytes.Load(),
+			RXBytesPerSec: rxBps,
+			TXBytesPerSec: txBps,
 		}
 
 		if verbose && portCount > 1 {
@@ -226,6 +255,138 @@ func (f *Forwarder) RuleStatuses(verbose bool) []admin.RuleStatus {
 		out = append(out, rs)
 	}
 	return out
+}
+
+// CheckTargets verifies TCP reachability for Exit's own configured forwarding rules.
+// Only rule names synced from Edge (merged with local target_overrides) are dialed; arbitrary
+// host:port inputs are never accepted. Range rules test their first port only; UDP rules report unsupported.
+func (f *Forwarder) CheckTargets(ctx context.Context, ruleNames []string, timeout time.Duration) []protocol.TargetCheckResult {
+	timeout = admin.ClampProbeTimeout(timeout, 2*time.Second)
+
+	type targetJob struct {
+		idx         int
+		name        string
+		proto       string
+		targetAddr  string
+		firstOnly   bool
+		unknownRule bool
+	}
+
+	f.mu.RLock()
+	var jobs []targetJob
+	if len(ruleNames) > 0 {
+		byName := make(map[string]*resolvedTargetRule, len(f.rules))
+		for _, r := range f.rules {
+			byName[r.descriptor.Name] = r
+		}
+		for i, name := range ruleNames {
+			r, ok := byName[name]
+			if !ok {
+				jobs = append(jobs, targetJob{idx: i, name: name, unknownRule: true})
+				continue
+			}
+			jobs = append(jobs, targetJob{
+				idx:        i,
+				name:       r.descriptor.Name,
+				proto:      r.descriptor.Protocol,
+				targetAddr: net.JoinHostPort(r.targetHost, strconv.Itoa(int(r.targetStart))),
+				firstOnly:  r.targetEnd > r.targetStart,
+			})
+		}
+	} else {
+		ids := make([]int, 0, len(f.rules))
+		for id := range f.rules {
+			ids = append(ids, int(id))
+		}
+		sort.Ints(ids)
+		for i, id := range ids {
+			r := f.rules[uint16(id)]
+			jobs = append(jobs, targetJob{
+				idx:        i,
+				name:       r.descriptor.Name,
+				proto:      r.descriptor.Protocol,
+				targetAddr: net.JoinHostPort(r.targetHost, strconv.Itoa(int(r.targetStart))),
+				firstOnly:  r.targetEnd > r.targetStart,
+			})
+		}
+	}
+	f.mu.RUnlock()
+
+	results := make([]protocol.TargetCheckResult, len(jobs))
+	sem := make(chan struct{}, maxConcurrentTargetChecks)
+	var wg sync.WaitGroup
+
+	for _, job := range jobs {
+		if job.unknownRule {
+			results[job.idx] = protocol.TargetCheckResult{
+				Rule:   job.name,
+				Status: "error",
+				OK:     false,
+				Error:  "unknown rule",
+			}
+			continue
+		}
+		if strings.EqualFold(job.proto, "udp") {
+			results[job.idx] = protocol.TargetCheckResult{
+				Rule:               job.name,
+				Target:             job.targetAddr,
+				Status:             "unsupported",
+				OK:                 false,
+				RangeFirstPortOnly: job.firstOnly,
+				Error:              "udp target check unsupported",
+			}
+			continue
+		}
+
+		wg.Add(1)
+		go func(j targetJob) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[j.idx] = protocol.TargetCheckResult{
+					Rule:               j.name,
+					Target:             j.targetAddr,
+					Status:             "error",
+					OK:                 false,
+					RangeFirstPortOnly: j.firstOnly,
+					Error:              ctx.Err().Error(),
+				}
+				return
+			}
+
+			dialCtx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+
+			dialer := &net.Dialer{Timeout: timeout}
+			start := time.Now()
+			conn, err := dialer.DialContext(dialCtx, "tcp", j.targetAddr)
+			elapsedMs := float64(time.Since(start)) / float64(time.Millisecond)
+			if err != nil {
+				results[j.idx] = protocol.TargetCheckResult{
+					Rule:               j.name,
+					Target:             j.targetAddr,
+					Status:             "error",
+					OK:                 false,
+					RangeFirstPortOnly: j.firstOnly,
+					Error:              err.Error(),
+				}
+				return
+			}
+			_ = conn.Close()
+			results[j.idx] = protocol.TargetCheckResult{
+				Rule:               j.name,
+				Target:             j.targetAddr,
+				Status:             "ok",
+				OK:                 true,
+				RTTMs:              elapsedMs,
+				RangeFirstPortOnly: j.firstOnly,
+			}
+		}(job)
+	}
+	wg.Wait()
+	return results
 }
 
 // ResolveTarget computes the destination host:port for a given StreamHeader.
@@ -267,7 +428,8 @@ func (f *Forwarder) getMetrics(ruleID uint16, listenPort uint16) (*ruleMetrics, 
 	return r.metrics, pm
 }
 
-// HandleStream reads the 6-byte StreamHeader, resolves the target, dials it, and relays bytes.
+// HandleStream reads the 6-byte StreamHeader, handles echo probes immediately, or resolves the target,
+// dials it, and relays bytes with live atomic byte counting.
 // Any PROXY protocol v2 header written by Edge immediately after the 6-byte header passes through untouched.
 func (f *Forwarder) HandleStream(ctx context.Context, stream mux.MuxStream) {
 	defer func() { _ = stream.Close() }()
@@ -275,6 +437,18 @@ func (f *Forwarder) HandleStream(ctx context.Context, stream mux.MuxStream) {
 	hdr, err := protocol.ReadStreamHeader(stream)
 	if err != nil {
 		f.logger.Debug("read stream header failed", "err", err)
+		return
+	}
+
+	// Data-path echo probe from Edge (gotunnel ping): echo 8-byte probe_id and close immediately.
+	if hdr.IsEchoProbe() {
+		_ = stream.SetDeadline(time.Now().Add(5 * time.Second))
+		probeID, err := protocol.ReadEchoID(stream)
+		if err != nil {
+			f.logger.Debug("read echo probe id failed", "err", err)
+			return
+		}
+		_ = protocol.WriteEchoID(stream, probeID)
 		return
 	}
 
@@ -324,24 +498,28 @@ func (f *Forwarder) HandleStream(ctx context.Context, stream mux.MuxStream) {
 	defer f.ActiveStreams.Add(-1)
 
 	rm, pm := f.getMetrics(hdr.RuleID, listenPort)
+	txCounters := make([]*atomic.Int64, 0, 3)
+	rxCounters := make([]*atomic.Int64, 0, 3)
+	txCounters = append(txCounters, &f.TxBytes)
+	rxCounters = append(rxCounters, &f.RxBytes)
 	if rm != nil {
 		rm.activeStreams.Add(1)
 		defer rm.activeStreams.Add(-1)
+		txCounters = append(txCounters, &rm.txBytes)
+		rxCounters = append(rxCounters, &rm.rxBytes)
 	}
 	if pm != nil {
 		pm.activeStreams.Add(1)
 		defer pm.activeStreams.Add(-1)
+		txCounters = append(txCounters, &pm.txBytes)
+		rxCounters = append(rxCounters, &pm.rxBytes)
 	}
 
-	tx, rx, _ := relay.Relay(ctx, stream, targetConn, f.copyBufSize)
-	f.TxBytes.Add(tx)
-	f.RxBytes.Add(rx)
-	if rm != nil {
-		rm.txBytes.Add(tx)
-		rm.rxBytes.Add(rx)
-	}
-	if pm != nil {
-		pm.txBytes.Add(tx)
-		pm.rxBytes.Add(rx)
-	}
+	// Direction convention: stream->targetConn (a->b) is TX (↑ from end user);
+	// targetConn->stream (b->a) is RX (↓ toward end user).
+	_, _, _ = relay.RelayWithOptions(ctx, stream, targetConn, relay.RelayOptions{
+		BufSize:    f.copyBufSize,
+		TXCounters: txCounters,
+		RXCounters: rxCounters,
+	})
 }

@@ -5,7 +5,10 @@ import (
 	"encoding/base64"
 	"fmt"
 	"log/slog"
+	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sahmadiut/gotunnel/internal/admin"
@@ -25,10 +28,13 @@ type Client struct {
 	pool          *PoolManager
 	control       *ControlClient
 	adminSrv      *admin.Server
+	rateSampler   *admin.RateSampler
+	healthTracker *admin.HealthTracker
 	logger        *slog.Logger
 	startedAt     time.Time
 	version       string
 	commit        string
+	pingProbeSeq  atomic.Uint64
 
 	mu           sync.Mutex
 	stopCancel   context.CancelFunc
@@ -54,10 +60,13 @@ func NewClient(cfg *config.ExitConfig, logger *slog.Logger) (*Client, error) {
 		}
 	}
 
+	fwd := NewForwarder(cfg, logger)
 	c := &Client{
 		cfg:           cfg,
 		echConfigList: echBytes,
-		forwarder:     NewForwarder(cfg, logger),
+		forwarder:     fwd,
+		rateSampler:   admin.NewRateSampler(fwd.ByteTotals, time.Second),
+		healthTracker: admin.NewHealthTracker(admin.DefaultHealthHoldDuration),
 		logger:        logger,
 		startedAt:     time.Now(),
 		version:       "dev",
@@ -106,6 +115,7 @@ func NewClient(cfg *config.ExitConfig, logger *slog.Logger) (*Client, error) {
 		cfg.Resilience.HeartbeatMaxInterval.Std(),
 	)
 	c.adminSrv = admin.NewServer(cfg.Server.AdminSocket, c.Status)
+	c.adminSrv.SetPingHandlers(c.Ping, c.CheckTargets)
 	return c, nil
 }
 
@@ -135,6 +145,9 @@ func (c *Client) Control() *ControlClient { return c.control }
 // Pool returns Exit's supervised PoolManager.
 func (c *Client) Pool() *PoolManager { return c.pool }
 
+// RateSampler returns Exit's live throughput sampler.
+func (c *Client) RateSampler() *admin.RateSampler { return c.rateSampler }
+
 // TargetPoolSize implements SessionProvider.
 func (c *Client) TargetPoolSize() int {
 	return c.pool.TargetPoolSize()
@@ -145,22 +158,197 @@ func (c *Client) HealthySessions() []mux.MuxSession {
 	return c.pool.HealthySessions()
 }
 
+func instanceNameFromSocket(sock string) string {
+	sock = strings.TrimSpace(sock)
+	if sock == "" {
+		return ""
+	}
+	return strings.TrimSuffix(filepath.Base(sock), ".sock")
+}
+
+// Ping executes an on-demand data-path echo probe through the encrypted tunnel to Edge.
+func (c *Client) Ping(ctx context.Context, timeout time.Duration, allSessions bool) admin.PingResponse {
+	timeout = admin.ClampProbeTimeout(timeout, 3*time.Second)
+	stats := c.pool.Stats()
+
+	if c.control.IsSynced() && !c.control.PeerSupports(protocol.CapDataEcho) {
+		return admin.PingResponse{
+			OK:              false,
+			Unsupported:     true,
+			HealthySessions: stats.HealthyCount,
+			TotalSessions:   stats.TotalSlots,
+			Error:           "peer does not support data-path echo probes (older Edge)",
+		}
+	}
+
+	if allSessions {
+		list := c.pool.AllNonDrainingSessions()
+		if len(list) == 0 {
+			return admin.PingResponse{
+				OK:              false,
+				HealthySessions: stats.HealthyCount,
+				TotalSessions:   stats.TotalSlots,
+				Error:           ErrNoHealthySessions.Error(),
+			}
+		}
+		results := make([]admin.SessionPingResult, 0, len(list))
+		var (
+			okCount int
+			sumRTT  float64
+		)
+		for _, ns := range list {
+			rttMs, err := c.probeSession(ctx, ns.Session, timeout)
+			if err != nil {
+				results = append(results, admin.SessionPingResult{
+					SessionID: ns.ID,
+					OK:        false,
+					Error:     err.Error(),
+				})
+			} else {
+				okCount++
+				sumRTT += rttMs
+				results = append(results, admin.SessionPingResult{
+					SessionID: ns.ID,
+					OK:        true,
+					RTTMs:     rttMs,
+				})
+			}
+		}
+		avgRTT := 0.0
+		if okCount > 0 {
+			avgRTT = sumRTT / float64(okCount)
+		}
+		resp := admin.PingResponse{
+			OK:              okCount == len(results),
+			RTTMs:           avgRTT,
+			HealthySessions: stats.HealthyCount,
+			TotalSessions:   stats.TotalSlots,
+			Sessions:        results,
+		}
+		if !resp.OK {
+			resp.Error = fmt.Sprintf("%d/%d sessions failed echo probe", len(results)-okCount, len(results))
+		}
+		return resp
+	}
+
+	ns, err := c.pool.AcquireLeastLoaded()
+	if err != nil {
+		return admin.PingResponse{
+			OK:              false,
+			HealthySessions: stats.HealthyCount,
+			TotalSessions:   stats.TotalSlots,
+			Error:           err.Error(),
+		}
+	}
+
+	rttMs, err := c.probeSession(ctx, ns.Session, timeout)
+	if err != nil {
+		return admin.PingResponse{
+			OK:              false,
+			SessionID:       ns.ID,
+			HealthySessions: stats.HealthyCount,
+			TotalSessions:   stats.TotalSlots,
+			Error:           err.Error(),
+		}
+	}
+
+	return admin.PingResponse{
+		OK:              true,
+		SessionID:       ns.ID,
+		RTTMs:           rttMs,
+		HealthySessions: stats.HealthyCount,
+		TotalSessions:   stats.TotalSlots,
+	}
+}
+
+func (c *Client) probeSession(ctx context.Context, sess mux.MuxSession, timeout time.Duration) (float64, error) {
+	stream, err := sess.OpenStream()
+	if err != nil {
+		return 0, fmt.Errorf("open echo stream: %w", err)
+	}
+	defer func() { _ = stream.Close() }()
+
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	stop := context.AfterFunc(probeCtx, func() {
+		_ = stream.Close()
+	})
+	defer stop()
+
+	_ = stream.SetDeadline(time.Now().Add(timeout))
+	probeID := c.pingProbeSeq.Add(1)
+	start := time.Now() // Monotonic clock only.
+	if err := protocol.WriteEchoProbe(stream, probeID); err != nil {
+		return 0, err
+	}
+	gotID, err := protocol.ReadEchoID(stream)
+	if err != nil {
+		if probeCtx.Err() != nil {
+			return 0, fmt.Errorf("timeout after %s", timeout)
+		}
+		return 0, err
+	}
+	if gotID != probeID {
+		return 0, fmt.Errorf("echo probe_id mismatch: got %d, want %d", gotID, probeID)
+	}
+	return float64(time.Since(start)) / float64(time.Millisecond), nil
+}
+
+// CheckTargets verifies TCP reachability for Exit's own configured forwarding rules.
+func (c *Client) CheckTargets(ctx context.Context, timeout time.Duration) admin.TargetCheckResponse {
+	return admin.TargetCheckResponse{
+		Targets: c.forwarder.CheckTargets(ctx, nil, timeout),
+	}
+}
+
 // Status builds a live admin.StatusResponse snapshot for Exit.
 func (c *Client) Status(verbose bool) admin.StatusResponse {
+	now := time.Now()
 	stats := c.pool.Stats()
+	controlActive := c.control.HasActiveControl()
+	minRequired := stats.TotalSlots
+	if minRequired <= 0 {
+		minRequired = 1
+	}
+	state := c.healthTracker.Evaluate(now, stats.HealthyCount, minRequired, controlActive)
+	lat := c.control.LatencySnapshot()
+	rates := c.rateSampler.Snapshot()
+
+	var sessions []admin.SessionStatus
+	if verbose {
+		sessions = c.pool.SessionSnapshots(now)
+	}
+
 	return admin.StatusResponse{
+		InstanceName:  instanceNameFromSocket(c.cfg.Server.AdminSocket),
 		Mode:          config.ModeExit,
-		UptimeSeconds: time.Since(c.startedAt).Seconds(),
+		State:         state,
+		UptimeSeconds: now.Sub(c.startedAt).Seconds(),
 		Version:       c.version,
 		Pool: admin.PoolStatus{
-			Healthy:      stats.HealthyCount,
-			Total:        stats.TotalSlots,
-			Mux:          c.cfg.Pool.Mux,
-			TLSEngine:    c.cfg.TLS.Engine,
-			ControlRTTMs: c.control.SmoothedRTTMs(),
-			Reconnects:   stats.ReconnectCount,
+			Healthy:       stats.HealthyCount,
+			Suspect:       stats.SuspectCount,
+			Draining:      stats.DrainingCount,
+			Total:         stats.TotalSlots,
+			MinRequired:   minRequired,
+			Mux:           c.cfg.Pool.Mux,
+			TLSEngine:     c.cfg.TLS.Engine,
+			Fingerprint:   c.cfg.TLS.Fingerprint,
+			ControlActive: controlActive,
+			ControlRTTMs:  c.control.SmoothedRTTMs(),
+			Reconnects:    stats.ReconnectCount,
+			Rotations:     stats.RotationCount,
 		},
-		Rules: c.forwarder.RuleStatuses(verbose),
+		Latency: lat,
+		Traffic: admin.TrafficStatus{
+			RXBytes:       c.forwarder.RxBytes.Load(),
+			TXBytes:       c.forwarder.TxBytes.Load(),
+			RXBytesPerSec: rates.TotalRXBytesPerSec,
+			TXBytesPerSec: rates.TotalTXBytesPerSec,
+		},
+		Sessions: sessions,
+		Rules:    c.forwarder.RuleStatusesWithRates(verbose, rates),
 	}
 }
 
@@ -184,7 +372,7 @@ func (c *Client) logStartupSummary() {
 }
 
 // Start starts the local AdminServer, logs the startup summary, launches all per-slot pool supervisors
-// concurrently, and starts ControlClient in the background.
+// concurrently, and starts ControlClient and the live RateSampler in the background.
 func (c *Client) Start(_ context.Context) error {
 	stopCtx, stopCancel := context.WithCancel(context.Background())
 
@@ -199,6 +387,7 @@ func (c *Client) Start(_ context.Context) error {
 		}
 	}
 
+	c.rateSampler.Start(stopCtx)
 	c.logStartupSummary()
 	c.pool.Start(stopCtx)
 
@@ -257,6 +446,7 @@ func (c *Client) Shutdown() {
 		if stopCancel != nil {
 			stopCancel()
 		}
+		c.rateSampler.Stop()
 		c.pool.Close()
 		c.wg.Wait()
 

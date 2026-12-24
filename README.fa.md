@@ -103,17 +103,28 @@ gotunnel edge -c /etc/gotunnel/edge.yaml
 gotunnel exit -c /etc/gotunnel/exit.yaml
 ```
 
-### ۴. مشاهده وضعیت لحظه‌ای
+### ۴. پایش زنده تانل و پینگ درون‌تانلی
 
 ```bash
-# نمایش خلاصه (سلامت استخر، تاخیر کانال کنترل، آمار decoy و auth، صف GraceQueue و آمار قوانین)
-gotunnel status -s /run/gotunnel/edge.sock
+# داشبورد زنده ترمینال با بروزرسانی خودکار (در صورت وجود یک نمونه فعال، به‌طور خودکار انتخاب می‌شود)
+gotunnel status --watch
+gotunnel status edge-2087 --watch --interval 1s
 
-# نمایش جزئیات به تفکیک هر پورت فعال در بازه‌ها
-gotunnel status -s /run/gotunnel/edge.sock --verbose
+# نمایش جدول سلامت نشست‌های استخر و جزئیات پورت‌های فعال در بازه‌ها
+gotunnel status edge-2087 --verbose
 
-# خروجی JSON برای اسکریپت‌ها و ابزارهای پایش
-gotunnel status -s /run/gotunnel/edge.sock --json
+# خروجی JSON برای اسکریپت‌ها (یا جریان NDJSON همراه با --watch --json)
+gotunnel status edge-2087 --json
+gotunnel status edge-2087 --watch --json
+
+# سنجش تأخیر سرتاسری مسیر داده از درون تانل رمزنگاری‌شده
+gotunnel ping edge-2087 -n 5 -i 1s
+
+# آزمایش همه نشست‌های فعال استخر به صورت مجزا
+gotunnel ping edge-2087 --all-sessions
+
+# بررسی دسترس‌پذیری TCP مقصدهای تنظیم‌شده از سمت Exit
+gotunnel ping edge-2087 --targets
 ```
 
 ## راهنمای پارامترها

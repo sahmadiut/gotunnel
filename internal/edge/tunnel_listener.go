@@ -4,14 +4,17 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sahmadiut/gotunnel/internal/config"
 	gtcrypto "github.com/sahmadiut/gotunnel/internal/crypto"
 	"github.com/sahmadiut/gotunnel/internal/mux"
+	"github.com/sahmadiut/gotunnel/internal/protocol"
 	"github.com/sahmadiut/gotunnel/internal/transport"
 )
 
@@ -359,7 +362,40 @@ func (t *TunnelListener) handleConn(ctx context.Context, rawConn net.Conn) {
 		t.wg.Add(1)
 		go func(st mux.MuxStream) {
 			defer t.wg.Done()
-			t.control.ServeStream(ctx, st)
+			t.handleInboundExitStream(ctx, st)
 		}(stream)
 	}
+}
+
+func (t *TunnelListener) handleInboundExitStream(ctx context.Context, st mux.MuxStream) {
+	// Briefly peek for an immediate data-path echo probe header (sent by Exit `gotunnel ping`).
+	// Control streams wait for Edge's MsgPortSync first, so they time out immediately after 15ms
+	// and fall through to ControlServer.ServeStream with zero breaking changes for older peers.
+	_ = st.SetReadDeadline(time.Now().Add(15 * time.Millisecond))
+	var first [1]byte
+	n, err := st.Read(first[:])
+	_ = st.SetReadDeadline(time.Time{})
+	if err == nil && n == 1 && first[0] == protocol.StreamHeaderVersion {
+		var rest [protocol.StreamHeaderLen - 1]byte
+		if _, err := io.ReadFull(st, rest[:]); err != nil {
+			_ = st.Close()
+			return
+		}
+		if rest[4]&protocol.FlagEchoProbe != 0 {
+			defer func() { _ = st.Close() }()
+			if probeID, err := protocol.ReadEchoID(st); err == nil {
+				_ = protocol.WriteEchoID(st, probeID)
+			}
+			return
+		}
+		_ = st.Close()
+		return
+	}
+	if err != nil {
+		if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+			_ = st.Close()
+			return
+		}
+	}
+	t.control.ServeStream(ctx, st)
 }

@@ -2,6 +2,7 @@ package exit
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -10,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sahmadiut/gotunnel/internal/admin"
 	gtcrypto "github.com/sahmadiut/gotunnel/internal/crypto"
 	"github.com/sahmadiut/gotunnel/internal/mux"
 )
@@ -23,6 +25,15 @@ const (
 	defaultMaxDrainingPerSlot  = 2
 	defaultRotationDrainPoll   = 50 * time.Millisecond
 )
+
+// ErrNoHealthySessions indicates that Exit currently has no healthy active sessions.
+var ErrNoHealthySessions = errors.New("no healthy sessions available in Exit pool")
+
+// NamedSession pairs a stable slot identifier (e.g. "slot-0") with its MuxSession.
+type NamedSession struct {
+	ID      string
+	Session mux.MuxSession
+}
 
 // BackoffConfig configures per-slot Exponential Backoff + Full Jitter reconnect delays.
 type BackoffConfig struct {
@@ -108,6 +119,8 @@ type RotationConfig struct {
 // PoolManagerStats holds a live snapshot of Exit's managed connection pool.
 type PoolManagerStats struct {
 	HealthyCount   int
+	SuspectCount   int
+	DrainingCount  int
 	TotalSlots     int
 	ReconnectCount uint64
 	RotationCount  uint64
@@ -142,6 +155,7 @@ type PoolManager struct {
 	mu                   sync.RWMutex
 	slots                []mux.MuxSession
 	slotActivity         []*mux.ActivityTracker
+	slotCreatedAt        []time.Time
 	slotSuspect          []bool
 	drainingPerSlot      []atomic.Int32
 	liveness             LivenessConfig
@@ -187,6 +201,7 @@ func NewPoolManager(
 		},
 		slots:           make([]mux.MuxSession, size),
 		slotActivity:    make([]*mux.ActivityTracker, size),
+		slotCreatedAt:   make([]time.Time, size),
 		slotSuspect:     make([]bool, size),
 		drainingPerSlot: make([]atomic.Int32, size),
 	}
@@ -283,6 +298,24 @@ func (pm *PoolManager) healthyCountLocked() int {
 	return healthy
 }
 
+func (pm *PoolManager) suspectCountLocked() int {
+	suspect := 0
+	for i, s := range pm.slots {
+		if s != nil && !s.IsClosed() && pm.slotSuspect[i] {
+			suspect++
+		}
+	}
+	return suspect
+}
+
+func (pm *PoolManager) drainingCount() int {
+	total := 0
+	for i := range pm.drainingPerSlot {
+		total += int(pm.drainingPerSlot[i].Load())
+	}
+	return total
+}
+
 func (pm *PoolManager) runLivenessLoop(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -321,6 +354,7 @@ func (pm *PoolManager) EvaluateLiveness(now time.Time) (suspectCount int, evicte
 			toClose = append(toClose, s)
 			pm.slots[i] = nil
 			pm.slotActivity[i] = nil
+			pm.slotCreatedAt[i] = time.Time{}
 			pm.slotSuspect[i] = false
 			evictedSlots = append(evictedSlots, i)
 			continue
@@ -481,10 +515,12 @@ func extractTracker(sess mux.MuxSession) *mux.ActivityTracker {
 
 func (pm *PoolManager) registerSlotSession(slotIdx int, sess mux.MuxSession) (prevHealthy, currHealthy int) {
 	tracker := extractTracker(sess)
+	now := time.Now()
 	pm.mu.Lock()
 	prevHealthy = pm.healthyCountLocked()
 	pm.slots[slotIdx] = sess
 	pm.slotActivity[slotIdx] = tracker
+	pm.slotCreatedAt[slotIdx] = now
 	pm.slotSuspect[slotIdx] = false
 	currHealthy = pm.healthyCountLocked()
 	pm.mu.Unlock()
@@ -670,6 +706,7 @@ func (pm *PoolManager) superviseSlot(ctx context.Context, slotIdx int) {
 		if pm.slots[slotIdx] == sess {
 			pm.slots[slotIdx] = nil
 			pm.slotActivity[slotIdx] = nil
+			pm.slotCreatedAt[slotIdx] = time.Time{}
 			pm.slotSuspect[slotIdx] = false
 		}
 		currHealthy = pm.healthyCountLocked()
@@ -716,6 +753,83 @@ func (pm *PoolManager) HealthySessions() []mux.MuxSession {
 	return out
 }
 
+// AcquireLeastLoaded selects the healthy, non-suspect slot with the fewest active streams.
+func (pm *PoolManager) AcquireLeastLoaded() (NamedSession, error) {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+
+	var best NamedSession
+	bestStreams := int(^uint(0) >> 1)
+	for i, s := range pm.slots {
+		if s == nil || s.IsClosed() || pm.slotSuspect[i] {
+			continue
+		}
+		n := s.NumStreams()
+		if n < bestStreams {
+			bestStreams = n
+			best = NamedSession{ID: fmt.Sprintf("slot-%d", i), Session: s}
+		}
+	}
+	if best.Session == nil {
+		return NamedSession{}, ErrNoHealthySessions
+	}
+	return best, nil
+}
+
+// AllNonDrainingSessions returns every open, non-draining active slot session (healthy or suspect).
+func (pm *PoolManager) AllNonDrainingSessions() []NamedSession {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+
+	out := make([]NamedSession, 0, pm.size)
+	for i, s := range pm.slots {
+		if s == nil || s.IsClosed() {
+			continue
+		}
+		out = append(out, NamedSession{
+			ID:      fmt.Sprintf("slot-%d", i),
+			Session: s,
+		})
+	}
+	return out
+}
+
+// SessionSnapshots returns per-session health details for verbose status output.
+func (pm *PoolManager) SessionSnapshots(now time.Time) []admin.SessionStatus {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+
+	out := make([]admin.SessionStatus, 0, pm.size)
+	for i, s := range pm.slots {
+		if s == nil || s.IsClosed() {
+			continue
+		}
+		state := "healthy"
+		if pm.slotSuspect[i] {
+			state = "suspect"
+		}
+		var ageSec float64
+		if !pm.slotCreatedAt[i].IsZero() {
+			ageSec = now.Sub(pm.slotCreatedAt[i]).Seconds()
+			if ageSec < 0 {
+				ageSec = 0
+			}
+		}
+		var lastSeenMs int64
+		if tr := pm.slotActivity[i]; tr != nil {
+			lastSeenMs = tr.IdleFor(now).Milliseconds()
+		}
+		out = append(out, admin.SessionStatus{
+			ID:            fmt.Sprintf("slot-%d", i),
+			State:         state,
+			ActiveStreams: int64(s.NumStreams()),
+			AgeSec:        ageSec,
+			LastSeenMs:    lastSeenMs,
+		})
+	}
+	return out
+}
+
 // SlotSession returns the current session in slot idx (or nil).
 func (pm *PoolManager) SlotSession(idx int) mux.MuxSession {
 	pm.mu.RLock()
@@ -726,15 +840,18 @@ func (pm *PoolManager) SlotSession(idx int) mux.MuxSession {
 	return pm.slots[idx]
 }
 
-// Stats returns a live snapshot of pool health, total slots, reconnect count, rotation count, and last error.
+// Stats returns a live snapshot of pool health, suspect/draining counts, total slots, reconnect/rotation counts, and last error.
 func (pm *PoolManager) Stats() PoolManagerStats {
 	pm.mu.RLock()
 	healthy := pm.healthyCountLocked()
+	suspect := pm.suspectCountLocked()
 	lastErr := pm.lastError
 	pm.mu.RUnlock()
 
 	return PoolManagerStats{
 		HealthyCount:   healthy,
+		SuspectCount:   suspect,
+		DrainingCount:  pm.drainingCount(),
 		TotalSlots:     pm.size,
 		ReconnectCount: pm.reconnectCount.Load(),
 		RotationCount:  pm.rotationCount.Load(),
@@ -766,6 +883,7 @@ func (pm *PoolManager) Close() {
 			all = append(all, s)
 			pm.slots[i] = nil
 			pm.slotActivity[i] = nil
+			pm.slotCreatedAt[i] = time.Time{}
 			pm.slotSuspect[i] = false
 		}
 	}

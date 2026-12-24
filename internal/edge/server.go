@@ -6,8 +6,12 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sahmadiut/gotunnel/internal/admin"
@@ -26,12 +30,15 @@ type Server struct {
 	tunnel         *TunnelListener
 	forward        *ForwardManager
 	adminSrv       *admin.Server
+	rateSampler    *admin.RateSampler
+	healthTracker  *admin.HealthTracker
 	logger         *slog.Logger
 	startedAt      time.Time
 	version        string
 	commit         string
 	livenessCancel context.CancelFunc
 	livenessDone   chan struct{}
+	pingProbeSeq   atomic.Uint64
 
 	shutdownOnce sync.Once
 }
@@ -61,18 +68,21 @@ func NewServer(cfg *config.EdgeConfig, tlsCfg *tls.Config, logger *slog.Logger) 
 	pool.SetOnReady(forward.GraceQueue().NotifyPoolReady)
 
 	s := &Server{
-		cfg:       cfg,
-		rules:     rules,
-		pool:      pool,
-		control:   control,
-		tunnel:    tunnel,
-		forward:   forward,
-		logger:    logger,
-		startedAt: time.Now(),
-		version:   "dev",
-		commit:    "none",
+		cfg:           cfg,
+		rules:         rules,
+		pool:          pool,
+		control:       control,
+		tunnel:        tunnel,
+		forward:       forward,
+		rateSampler:   admin.NewRateSampler(forward.ByteTotals, time.Second),
+		healthTracker: admin.NewHealthTracker(admin.DefaultHealthHoldDuration),
+		logger:        logger,
+		startedAt:     time.Now(),
+		version:       "dev",
+		commit:        "none",
 	}
 	s.adminSrv = admin.NewServer(cfg.Listen.AdminSocket, s.Status)
+	s.adminSrv.SetPingHandlers(s.Ping, s.CheckTargets)
 	return s, nil
 }
 
@@ -102,27 +112,288 @@ func (s *Server) Control() *ControlServer { return s.control }
 // ForwardManager returns the Edge ForwardManager.
 func (s *Server) ForwardManager() *ForwardManager { return s.forward }
 
+// RateSampler returns the Edge live throughput sampler.
+func (s *Server) RateSampler() *admin.RateSampler { return s.rateSampler }
+
+func instanceNameFromSocket(sock string) string {
+	sock = strings.TrimSpace(sock)
+	if sock == "" {
+		return ""
+	}
+	return strings.TrimSuffix(filepath.Base(sock), ".sock")
+}
+
+// Ping executes an on-demand data-path echo probe through the encrypted tunnel.
+// When allSessions is false, it picks a session using the same AcquireLeastLoaded balancer as user traffic.
+// When allSessions is true, it probes every non-draining live session in the pool.
+func (s *Server) Ping(ctx context.Context, timeout time.Duration, allSessions bool) admin.PingResponse {
+	timeout = admin.ClampProbeTimeout(timeout, 3*time.Second)
+
+	healthy, _, total := s.poolCounts()
+	if s.control.IsSynced() && !s.control.PeerSupports(protocol.CapDataEcho) {
+		return admin.PingResponse{
+			OK:              false,
+			Unsupported:     true,
+			HealthySessions: healthy,
+			TotalSessions:   total,
+			Error:           "peer does not support data-path echo probes (older Exit)",
+		}
+	}
+
+	if allSessions {
+		list := s.pool.List()
+		sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
+		results := make([]admin.SessionPingResult, 0, len(list))
+		var (
+			okCount int
+			sumRTT  float64
+		)
+		for _, ps := range list {
+			if ps.Session == nil || ps.Session.IsClosed() || ps.Draining.Load() {
+				continue
+			}
+			rttMs, err := s.probeSession(ctx, ps, timeout)
+			if err != nil {
+				results = append(results, admin.SessionPingResult{
+					SessionID: ps.ID,
+					OK:        false,
+					Error:     err.Error(),
+				})
+			} else {
+				okCount++
+				sumRTT += rttMs
+				results = append(results, admin.SessionPingResult{
+					SessionID: ps.ID,
+					OK:        true,
+					RTTMs:     rttMs,
+				})
+			}
+		}
+		if len(results) == 0 {
+			return admin.PingResponse{
+				OK:              false,
+				HealthySessions: healthy,
+				TotalSessions:   total,
+				Error:           ErrNoHealthySessions.Error(),
+			}
+		}
+		avgRTT := 0.0
+		if okCount > 0 {
+			avgRTT = sumRTT / float64(okCount)
+		}
+		resp := admin.PingResponse{
+			OK:              okCount == len(results),
+			RTTMs:           avgRTT,
+			HealthySessions: healthy,
+			TotalSessions:   total,
+			Sessions:        results,
+		}
+		if !resp.OK {
+			resp.Error = fmt.Sprintf("%d/%d sessions failed echo probe", len(results)-okCount, len(results))
+		}
+		return resp
+	}
+
+	ps, err := s.pool.AcquireLeastLoaded()
+	if err != nil {
+		return admin.PingResponse{
+			OK:              false,
+			HealthySessions: healthy,
+			TotalSessions:   total,
+			Error:           err.Error(),
+		}
+	}
+
+	rttMs, err := s.probeSession(ctx, ps, timeout)
+	if err != nil {
+		return admin.PingResponse{
+			OK:              false,
+			SessionID:       ps.ID,
+			HealthySessions: healthy,
+			TotalSessions:   total,
+			Error:           err.Error(),
+		}
+	}
+
+	return admin.PingResponse{
+		OK:              true,
+		SessionID:       ps.ID,
+		RTTMs:           rttMs,
+		HealthySessions: healthy,
+		TotalSessions:   total,
+	}
+}
+
+func (s *Server) probeSession(ctx context.Context, ps *PooledSession, timeout time.Duration) (float64, error) {
+	stream, err := ps.Session.OpenStream()
+	if err != nil {
+		return 0, fmt.Errorf("open echo stream: %w", err)
+	}
+	defer func() { _ = stream.Close() }()
+
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	stop := context.AfterFunc(probeCtx, func() {
+		_ = stream.Close()
+	})
+	defer stop()
+
+	_ = stream.SetDeadline(time.Now().Add(timeout))
+	probeID := s.pingProbeSeq.Add(1)
+	start := time.Now() // Monotonic clock only.
+	if err := protocol.WriteEchoProbe(stream, probeID); err != nil {
+		return 0, err
+	}
+	gotID, err := protocol.ReadEchoID(stream)
+	if err != nil {
+		if probeCtx.Err() != nil {
+			return 0, fmt.Errorf("timeout after %s", timeout)
+		}
+		return 0, err
+	}
+	if gotID != probeID {
+		return 0, fmt.Errorf("echo probe_id mismatch: got %d, want %d", gotID, probeID)
+	}
+	return float64(time.Since(start)) / float64(time.Millisecond), nil
+}
+
+// CheckTargets asks Exit to verify TCP reachability for configured rules via the control channel.
+func (s *Server) CheckTargets(ctx context.Context, timeout time.Duration) admin.TargetCheckResponse {
+	return s.control.CheckTargets(ctx, nil, timeout)
+}
+
+func (s *Server) poolCounts() (healthy, suspect, total int) {
+	now := time.Now()
+	_ = now
+	list := s.pool.List()
+	draining := 0
+	for _, ps := range list {
+		if ps.Session == nil || ps.Session.IsClosed() {
+			continue
+		}
+		if ps.Draining.Load() {
+			draining++
+			continue
+		}
+		if ps.Suspect.Load() {
+			suspect++
+			continue
+		}
+		healthy++
+	}
+	lastStats := s.control.LastPoolStats()
+	total = lastStats.TargetSize
+	if total < healthy+suspect {
+		total = healthy + suspect
+	}
+	return healthy, suspect, total
+}
+
 // Status builds a live admin.StatusResponse snapshot for Edge.
 func (s *Server) Status(verbose bool) admin.StatusResponse {
+	now := time.Now()
 	lastStats := s.control.LastPoolStats()
-	total := lastStats.TargetSize
-	healthy := s.pool.Count()
-	if total < healthy {
-		total = healthy
+
+	list := s.pool.List()
+	var healthy, suspect, draining int
+	var sessions []admin.SessionStatus
+	if verbose {
+		sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
+		sessions = make([]admin.SessionStatus, 0, len(list))
 	}
+	for _, ps := range list {
+		if ps.Session == nil || ps.Session.IsClosed() {
+			continue
+		}
+		stLabel := "healthy"
+		switch {
+		case ps.Draining.Load():
+			draining++
+			stLabel = "draining"
+		case ps.Suspect.Load():
+			suspect++
+			stLabel = "suspect"
+		default:
+			healthy++
+		}
+		if verbose {
+			lastSeenMs := time.Since(ps.LastInbound()).Milliseconds()
+			if lastSeenMs < 0 {
+				lastSeenMs = 0
+			}
+			sessions = append(sessions, admin.SessionStatus{
+				ID:            ps.ID,
+				State:         stLabel,
+				ActiveStreams: ps.ActiveStreams.Load(),
+				AgeSec:        time.Since(ps.CreatedAt).Seconds(),
+				LastSeenMs:    lastSeenMs,
+			})
+		}
+	}
+
+	total := lastStats.TargetSize
+	if total < healthy+suspect {
+		total = healthy + suspect
+	}
+	minReq := s.cfg.Pool.MinConnections
+	if minReq <= 0 {
+		minReq = 1
+	}
+	controlActive := s.control.HasActiveControl()
+	state := s.healthTracker.Evaluate(now, healthy, minReq, controlActive)
+
+	rates := s.rateSampler.Snapshot()
+	rules := s.forward.RuleStatuses(verbose)
+	var totalRX, totalTX int64
+	for i := range rules {
+		totalRX += rules[i].RXBytes
+		totalTX += rules[i].TXBytes
+		if rRate, ok := rates.PerRule[rules[i].Name]; ok {
+			rules[i].RXBytesPerSec = rRate[0]
+			rules[i].TXBytesPerSec = rRate[1]
+		}
+	}
+
+	latency := admin.LatencyStatus{
+		HasSamples: lastStats.RTTSamples > 0,
+		Samples:    lastStats.RTTSamples,
+		RTTLastMs:  lastStats.RTTLastMs,
+		RTTMinMs:   lastStats.RTTMinMs,
+		RTTAvgMs:   lastStats.RTTAvgMs,
+		RTTMaxMs:   lastStats.RTTMaxMs,
+		JitterMs:   lastStats.JitterMs,
+		TimeoutPct: lastStats.TimeoutPct,
+	}
+
 	decoy := s.tunnel.DecoyRouter()
 	gq := s.forward.GraceQueue()
 
 	return admin.StatusResponse{
+		InstanceName:  instanceNameFromSocket(s.cfg.Listen.AdminSocket),
 		Mode:          config.ModeEdge,
+		State:         state,
 		UptimeSeconds: time.Since(s.startedAt).Seconds(),
 		Version:       s.version,
 		Pool: admin.PoolStatus{
-			Healthy:      healthy,
-			Total:        total,
-			Mux:          s.cfg.Pool.Mux,
-			TLSEngine:    config.TLSEngineStdlib,
-			ControlRTTMs: lastStats.SmoothedRTTMs,
+			Healthy:       healthy,
+			Suspect:       suspect,
+			Draining:      draining,
+			Total:         total,
+			MinRequired:   minReq,
+			Mux:           s.cfg.Pool.Mux,
+			TLSEngine:     config.TLSEngineStdlib,
+			ControlActive: controlActive,
+			ControlRTTMs:  lastStats.SmoothedRTTMs,
+			Reconnects:    lastStats.Reconnects,
+			Rotations:     lastStats.Rotations,
+		},
+		Latency: latency,
+		Traffic: admin.TrafficStatus{
+			RXBytes:       totalRX,
+			TXBytes:       totalTX,
+			RXBytesPerSec: rates.TotalRXBytesPerSec,
+			TXBytesPerSec: rates.TotalTXBytesPerSec,
 		},
 		Decoy: &admin.DecoyStatus{
 			Stage1Hits:   decoy.Stage1DecoyHits.Load(),
@@ -135,7 +406,8 @@ func (s *Server) Status(verbose bool) admin.StatusResponse {
 			TimedOutTotal: gq.TimedOutTotal.Load(),
 			DroppedTotal:  gq.DroppedTotal.Load(),
 		},
-		Rules: s.forward.RuleStatuses(verbose),
+		Sessions: sessions,
+		Rules:    rules,
 	}
 }
 
@@ -190,6 +462,7 @@ func (s *Server) StartListeners(ctx context.Context) (net.Addr, error) {
 				"socket", s.adminSrv.SocketPath(), "err", err)
 		}
 	}
+	s.rateSampler.Start(context.Background())
 	s.startLivenessLoop()
 	s.logStartupSummary(tunnelAddr.String())
 	_ = service.NotifyReady()
@@ -240,6 +513,9 @@ func (s *Server) Shutdown() {
 		s.pool.CloseAll()
 		s.tunnel.CancelConnections()
 		s.stopLivenessLoop()
+		if s.rateSampler != nil {
+			s.rateSampler.Stop()
+		}
 		if s.adminSrv != nil {
 			_ = s.adminSrv.Close()
 		}

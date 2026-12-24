@@ -204,7 +204,7 @@ func TestCLI_StatusCommand_CompactVerboseAndJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("status compact failed: %v", err)
 	}
-	if !strings.Contains(out, "4/4 healthy") || !strings.Contains(out, "web-range [20000-20099]") {
+	if !strings.Contains(out, "4/4 healthy") || !strings.Contains(out, "web-range") || !strings.Contains(out, "20000-20099") {
 		t.Fatalf("unexpected compact status output:\n%s", out)
 	}
 	if strings.Contains(out, ":20005") {

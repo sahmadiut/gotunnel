@@ -33,6 +33,7 @@ func NewRootCmd() *cobra.Command {
 		newEdgeCmd(opts),
 		newExitCmd(opts),
 		newStatusCmd(opts),
+		newPingCmd(opts),
 		newServiceCmd(opts),
 	)
 

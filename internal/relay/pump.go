@@ -46,10 +46,35 @@ type readerOnly struct {
 	io.Reader
 }
 
-// RelayOptions configures buffer size and half-close idle timeout for RelayWithOptions.
+// countingWriter wraps a destination io.Writer and atomically increments counters on each Write,
+// counting bytes live as they flow while allowing the source's io.WriterTo (e.g. smux.Stream.WriteTo)
+// to continue working unmodified.
+type countingWriter struct {
+	dst      io.Writer
+	counters []*atomic.Int64
+}
+
+func (cw countingWriter) Write(p []byte) (int, error) {
+	n, err := cw.dst.Write(p)
+	if n > 0 {
+		delta := int64(n)
+		for _, c := range cw.counters {
+			if c != nil {
+				c.Add(delta)
+			}
+		}
+	}
+	return n, err
+}
+
+// RelayOptions configures buffer size, half-close idle timeout, and optional live atomic byte counters.
 type RelayOptions struct {
 	BufSize          int
 	HalfCloseTimeout time.Duration
+	// TXCounters are incremented live on every Write in the a->b direction.
+	TXCounters []*atomic.Int64
+	// RXCounters are incremented live on every Write in the b->a direction.
+	RXCounters []*atomic.Int64
 }
 
 // Relay performs zero-allocation bidirectional byte forwarding between a and b using sync.Pool
@@ -63,7 +88,7 @@ func Relay(ctx context.Context, a, b net.Conn, bufSize int) (txBytes, rxBytes in
 }
 
 // RelayWithOptions performs bidirectional forwarding between a and b with configurable
-// copy buffer size and half-close idle timeout.
+// copy buffer size, half-close idle timeout, and optional live byte counters.
 //
 // When src is a *net.TCPConn, it is wrapped in struct{ io.Reader } so io.CopyBuffer uses
 // the pooled buffer rather than bypassing it via TCPConn.WriteTo. Non-TCP sources (such as
@@ -93,7 +118,7 @@ func RelayWithOptions(ctx context.Context, a, b net.Conn, opts RelayOptions) (tx
 	)
 	wg.Add(2)
 
-	copyDir := func(dst, src net.Conn, written *int64, outErr *error) {
+	copyDir := func(dst, src net.Conn, counters []*atomic.Int64, written *int64, outErr *error) {
 		defer wg.Done()
 		bufPtr := pool.Get().(*[]byte)
 		defer pool.Put(bufPtr)
@@ -103,7 +128,12 @@ func RelayWithOptions(ctx context.Context, a, b net.Conn, opts RelayOptions) (tx
 			reader = readerOnly{src}
 		}
 
-		n, copyErr := io.CopyBuffer(dst, reader, *bufPtr)
+		var writer io.Writer = dst
+		if len(counters) > 0 {
+			writer = countingWriter{dst: dst, counters: counters}
+		}
+
+		n, copyErr := io.CopyBuffer(writer, reader, *bufPtr)
 		*written = n
 		*outErr = copyErr
 
@@ -118,8 +148,8 @@ func RelayWithOptions(ctx context.Context, a, b net.Conn, opts RelayOptions) (tx
 		}
 	}
 
-	go copyDir(b, a, &txBytes, &txErr)
-	go copyDir(a, b, &rxBytes, &rxErr)
+	go copyDir(b, a, opts.TXCounters, &txBytes, &txErr)
+	go copyDir(a, b, opts.RXCounters, &rxBytes, &rxErr)
 	wg.Wait()
 
 	_ = a.Close()

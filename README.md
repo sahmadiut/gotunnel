@@ -103,17 +103,28 @@ gotunnel edge -c /etc/gotunnel/edge.yaml
 gotunnel exit -c /etc/gotunnel/exit.yaml
 ```
 
-### 4. Inspect Runtime Status
+### 4. Live Tunnel Monitoring & In-Tunnel Ping
 
 ```bash
-# Compact summary (pool health, control RTT, decoy/auth, GraceQueue, per-rule totals)
-gotunnel status -s /run/gotunnel/edge.sock
+# Live auto-refreshing terminal dashboard (auto-selects when 1 instance is running)
+gotunnel status --watch
+gotunnel status edge-2087 --watch --interval 1s
 
-# Include per-port breakdown for active range ports
-gotunnel status -s /run/gotunnel/edge.sock --verbose
+# Include per-session health table and active range ports
+gotunnel status edge-2087 --verbose
 
-# Machine-readable JSON
-gotunnel status -s /run/gotunnel/edge.sock --json
+# Machine-readable JSON (or NDJSON stream with --watch --json)
+gotunnel status edge-2087 --json
+gotunnel status edge-2087 --watch --json
+
+# End-to-end data-path latency probe through the encrypted tunnel
+gotunnel ping edge-2087 -n 5 -i 1s
+
+# Probe every non-draining live session in the pool
+gotunnel ping edge-2087 --all-sessions
+
+# Verify upstream target TCP reachability via Exit
+gotunnel ping edge-2087 --targets
 ```
 
 ## Parameter Reference
