@@ -27,7 +27,9 @@ type TunnelListener struct {
 	control    *ControlServer
 	logger     *slog.Logger
 
-	AuthFailures atomic.Uint64
+	AuthFailures   atomic.Uint64
+	RejectedUnauth atomic.Uint64
+	unauthSem      chan struct{}
 
 	ln         net.Listener
 	connSeq    atomic.Uint64
@@ -70,8 +72,13 @@ func NewTunnelListener(
 		DialTimeout:  cfg.Decoy.DialTimeout.Std(),
 	}
 
+	var unauthSem chan struct{}
+	if cfg.Limits.MaxUnauthConns > 0 {
+		unauthSem = make(chan struct{}, cfg.Limits.MaxUnauthConns)
+	}
 	return &TunnelListener{
 		cfg:        cfg,
+		unauthSem:  unauthSem,
 		tlsCfg:     tlsCfg,
 		nonceCache: nonceCache,
 		decoy:      decoy,
@@ -164,6 +171,16 @@ func (t *TunnelListener) Serve(ctx context.Context) error {
 			continue
 		}
 
+		if t.unauthSem != nil {
+			select {
+			case t.unauthSem <- struct{}{}:
+			default:
+				t.RejectedUnauth.Add(1)
+				_ = rawConn.Close()
+				continue
+			}
+		}
+
 		t.wg.Add(1)
 		go func(c net.Conn) {
 			defer t.wg.Done()
@@ -248,6 +265,14 @@ func logEdgeSessionLeft(logger *slog.Logger, id string, prevCount, newCount int)
 }
 
 func (t *TunnelListener) handleConn(ctx context.Context, rawConn net.Conn) {
+	unauthReleased := false
+	releaseUnauth := func() {
+		if !unauthReleased && t.unauthSem != nil {
+			unauthReleased = true
+			<-t.unauthSem
+		}
+	}
+	defer releaseUnauth()
 	remoteAddr := ""
 	if rawConn.RemoteAddr() != nil {
 		remoteAddr = rawConn.RemoteAddr().String()
@@ -292,12 +317,18 @@ func (t *TunnelListener) handleConn(ctx context.Context, rawConn net.Conn) {
 		return
 	}
 
-	muxSess, err := mux.NewServer(tlsConn, mux.Config{
+	// Authentication succeeded; release the unauthenticated handshake slot immediately.
+	releaseUnauth()
+
+	activity := mux.NewActivityTracker()
+	actConn := mux.WrapActivityConn(tlsConn, activity)
+	muxSess, err := mux.NewServer(actConn, mux.Config{
 		Engine:            t.cfg.Pool.Mux,
 		KeepAliveInterval: t.cfg.Resilience.SmuxKeepaliveInterval.Std(),
 		KeepAliveTimeout:  t.cfg.Resilience.SmuxKeepaliveTimeout.Std(),
 		MaxReceiveBuffer:  t.cfg.Performance.SmuxMaxRecvBuffer,
 		MaxStreamBuffer:   t.cfg.Performance.SmuxMaxStreamBuffer,
+		MaxFrameSize:      t.cfg.Performance.SmuxMaxFrameSize,
 	})
 	if err != nil {
 		_ = tlsConn.Close()
@@ -306,8 +337,9 @@ func (t *TunnelListener) handleConn(ctx context.Context, rawConn net.Conn) {
 
 	id := fmt.Sprintf("sess-%d", t.connSeq.Add(1))
 	ps := &PooledSession{
-		ID:      id,
-		Session: muxSess,
+		ID:       id,
+		Session:  muxSess,
+		Activity: activity,
 	}
 	prevCount, newCount := t.pool.AddSession(ps)
 	logEdgeSessionJoined(t.logger, id, prevCount, newCount, remoteAddr, roleLabel(role))

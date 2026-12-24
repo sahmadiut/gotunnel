@@ -66,3 +66,19 @@ if VERSION="${TEST_VERSION}" INSTALL_DIR="${BAD_INSTALL_DIR}" DOWNLOAD_BASE_URL=
 fi
 [ ! -e "${BAD_INSTALL_DIR}/gotunnel" ] || { echo "FAIL: binary installed despite bad checksum" >&2; exit 1; }
 echo "PASS: corrupted checksum rejected cleanly"
+
+# 5. Offline installation via --file with valid sibling checksums.txt.
+(cd "${RELEASE_DIR}" && sha256sum "${ARCHIVE}" > checksums.txt)
+OFFLINE_DIR_1="${WORK_DIR}/bin_offline_1"
+INSTALL_DIR="${OFFLINE_DIR_1}" bash "${ROOT_DIR}/install.sh" --file "${RELEASE_DIR}/${ARCHIVE}"
+[ -x "${OFFLINE_DIR_1}/gotunnel" ] || { echo "FAIL: offline --file install failed" >&2; exit 1; }
+echo "PASS: offline --file install with sibling checksums.txt verified"
+
+# 6. Offline installation via LOCAL_FILE without checksums.txt.
+NO_SUM_DIR="${WORK_DIR}/no_sum"
+mkdir -p "${NO_SUM_DIR}"
+cp "${RELEASE_DIR}/${ARCHIVE}" "${NO_SUM_DIR}/${ARCHIVE}"
+OFFLINE_DIR_2="${WORK_DIR}/bin_offline_2"
+INSTALL_DIR="${OFFLINE_DIR_2}" LOCAL_FILE="${NO_SUM_DIR}/${ARCHIVE}" bash "${ROOT_DIR}/install.sh"
+[ -x "${OFFLINE_DIR_2}/gotunnel" ] || { echo "FAIL: offline LOCAL_FILE install without checksums.txt failed" >&2; exit 1; }
+echo "PASS: offline LOCAL_FILE install without checksums.txt verified"

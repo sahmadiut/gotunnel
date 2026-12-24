@@ -10,7 +10,7 @@ server:
 
 tls:
   engine: "utls"        # "utls" (browser mimicry) or "stdlib"
-  fingerprint: "chrome" # chrome | firefox | safari | randomized
+  fingerprint: "chrome" # chrome | firefox | safari | randomized (consistent per process)
   inner_sni: "tunnel.internal"
   outer_sni: "cdn.example.com"
   ech_config_list: "<base64-ech-config-list>"
@@ -21,23 +21,30 @@ auth:
 
 pool:
   size: 8
-  mux: "smux" # "smux" or "h2" (must match Edge)
+  mux: "smux" # smux v2
   prewarm: true
   dial_timeout: "10s"
   reconnect_min_backoff: "200ms"
   reconnect_max_backoff: "10s"
   reconnect_multiplier: 1.8
+  # Graceful background connection rotation (set both to "0s" to disable)
+  rotation_min_age: "20m"
+  rotation_max_age: "60m"
 
 resilience:
-  tcp_user_timeout: "15s"
+  tcp_user_timeout: "30s"
   tcp_keepalive_idle: "15s"
   tcp_keepalive_interval: "5s"
   tcp_keepalive_count: 3
   smux_keepalive_interval: "10s"
   smux_keepalive_timeout: "30s"
-  heartbeat_interval: "2s"
-  heartbeat_timeout: "6s"
-  grace_period: "4s"
+  # Two-stage per-session liveness (prevents false disconnects on lossy links)
+  suspect_after: "8s"
+  dead_after: "25s"
+  # Randomized control heartbeat interval (with random padding bytes)
+  heartbeat_min_interval: "2s"
+  heartbeat_max_interval: "5s"
+  grace_period: "10s"
 
 # Optional per-rule local target overrides (keyed by Edge forward rule name)
 target_overrides:
@@ -50,8 +57,9 @@ target_overrides:
 
 performance:
   copy_buffer_size: 32768
-  smux_max_recv_buffer: 4194304
+  smux_max_recv_buffer: 8388608
   smux_max_stream_buffer: 1048576
+  smux_max_frame_size: 32768
 
 logging:
   level: "info"

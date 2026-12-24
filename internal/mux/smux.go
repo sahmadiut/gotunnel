@@ -18,6 +18,7 @@ func buildSmuxConfig(cfg Config) (*smux.Config, error) {
 	sc.KeepAliveTimeout = cfg.KeepAliveTimeout
 	sc.MaxReceiveBuffer = cfg.MaxReceiveBuffer
 	sc.MaxStreamBuffer = cfg.MaxStreamBuffer
+	sc.MaxFrameSize = cfg.MaxFrameSize
 	if err := smux.VerifyConfig(sc); err != nil {
 		return nil, fmt.Errorf("invalid smux config: %w", err)
 	}

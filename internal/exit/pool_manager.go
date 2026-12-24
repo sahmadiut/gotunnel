@@ -20,6 +20,8 @@ const (
 	defaultBackoffMultiplier   = 1.8
 	defaultHealthyReset        = 5 * time.Second
 	defaultDialSummaryInterval = 15 * time.Second
+	defaultMaxDrainingPerSlot  = 2
+	defaultRotationDrainPoll   = 50 * time.Millisecond
 )
 
 // BackoffConfig configures per-slot Exponential Backoff + Full Jitter reconnect delays.
@@ -89,11 +91,26 @@ func NextBackoffAttempt(currentAttempt int, sessionDuration time.Duration, healt
 	return currentAttempt + 1
 }
 
+// LivenessConfig configures two-stage per-session liveness (Suspect and Dead) on Exit.
+type LivenessConfig struct {
+	SuspectAfter time.Duration
+	DeadAfter    time.Duration
+}
+
+// RotationConfig configures graceful age-based connection rotation on Exit slots.
+// Setting MaxAge <= 0 disables rotation.
+type RotationConfig struct {
+	MinAge             time.Duration
+	MaxAge             time.Duration
+	MaxDrainingPerSlot int
+}
+
 // PoolManagerStats holds a live snapshot of Exit's managed connection pool.
 type PoolManagerStats struct {
 	HealthyCount   int
 	TotalSlots     int
 	ReconnectCount uint64
+	RotationCount  uint64
 	LastError      string
 }
 
@@ -111,7 +128,8 @@ type DialSlotFunc func(ctx context.Context, slotIdx int, role byte) (mux.MuxSess
 // ServeSessionFunc runs the inbound stream accept loop for a slot's active session until disconnect or ctx cancel.
 type ServeSessionFunc func(ctx context.Context, slotIdx int, sess mux.MuxSession)
 
-// PoolManager supervises N independent outbound Exit tunnel slots with Exponential Backoff + Full Jitter.
+// PoolManager supervises N independent outbound Exit tunnel slots with Exponential Backoff + Full Jitter,
+// staggered startup, two-stage Suspect/Dead liveness, and graceful connection rotation.
 type PoolManager struct {
 	size    int
 	prewarm bool
@@ -123,8 +141,16 @@ type PoolManager struct {
 
 	mu                   sync.RWMutex
 	slots                []mux.MuxSession
+	slotActivity         []*mux.ActivityTracker
+	slotSuspect          []bool
+	drainingPerSlot      []atomic.Int32
+	liveness             LivenessConfig
+	rotation             RotationConfig
+	staggerMin           time.Duration
+	staggerMax           time.Duration
 	lastError            string
 	reconnectCount       atomic.Uint64
+	rotationCount        atomic.Uint64
 	draining             atomic.Bool
 	downWarned           atomic.Bool
 	dialFailuresInWindow atomic.Uint64
@@ -159,7 +185,10 @@ func NewPoolManager(
 		meta: PoolLogMeta{
 			DialSummaryInterval: defaultDialSummaryInterval,
 		},
-		slots: make([]mux.MuxSession, size),
+		slots:           make([]mux.MuxSession, size),
+		slotActivity:    make([]*mux.ActivityTracker, size),
+		slotSuspect:     make([]bool, size),
+		drainingPerSlot: make([]atomic.Int32, size),
 	}
 }
 
@@ -173,7 +202,45 @@ func (pm *PoolManager) SetLogMeta(meta PoolLogMeta) {
 	pm.mu.Unlock()
 }
 
-// Start launches all per-slot supervisor goroutines concurrently plus the rate-limited dial-failure reporter.
+// SetLiveness configures two-stage Suspect/Dead per-session liveness thresholds.
+func (pm *PoolManager) SetLiveness(cfg LivenessConfig) {
+	pm.mu.Lock()
+	pm.liveness = cfg
+	pm.mu.Unlock()
+}
+
+// SetRotation configures graceful age-based connection rotation.
+func (pm *PoolManager) SetRotation(cfg RotationConfig) {
+	if cfg.MaxAge > 0 && cfg.MinAge <= 0 {
+		cfg.MinAge = cfg.MaxAge / 2
+	}
+	if cfg.MaxAge > 0 && cfg.MinAge > cfg.MaxAge {
+		cfg.MinAge = cfg.MaxAge
+	}
+	if cfg.MaxDrainingPerSlot <= 0 {
+		cfg.MaxDrainingPerSlot = defaultMaxDrainingPerSlot
+	}
+	pm.mu.Lock()
+	pm.rotation = cfg
+	pm.mu.Unlock()
+}
+
+// SetStagger configures the per-slot startup dial stagger delay for slots 1..N-1 (slot 0 dials immediately).
+func (pm *PoolManager) SetStagger(minDelay, maxDelay time.Duration) {
+	if minDelay < 0 {
+		minDelay = 0
+	}
+	if maxDelay < minDelay {
+		maxDelay = minDelay
+	}
+	pm.mu.Lock()
+	pm.staggerMin = minDelay
+	pm.staggerMax = maxDelay
+	pm.mu.Unlock()
+}
+
+// Start launches all per-slot supervisor goroutines, the rate-limited dial-failure reporter,
+// and the liveness monitor.
 func (pm *PoolManager) Start(ctx context.Context) {
 	stopCtx, stopCancel := context.WithCancel(ctx)
 	pm.cancelMu.Lock()
@@ -193,16 +260,104 @@ func (pm *PoolManager) Start(ctx context.Context) {
 		defer pm.wg.Done()
 		pm.runDialFailureSummary(stopCtx)
 	}()
+
+	pm.mu.RLock()
+	hasLiveness := pm.liveness.SuspectAfter > 0 || pm.liveness.DeadAfter > 0
+	pm.mu.RUnlock()
+	if hasLiveness {
+		pm.wg.Add(1)
+		go func() {
+			defer pm.wg.Done()
+			pm.runLivenessLoop(stopCtx)
+		}()
+	}
 }
 
 func (pm *PoolManager) healthyCountLocked() int {
 	healthy := 0
-	for _, s := range pm.slots {
-		if s != nil && !s.IsClosed() {
+	for i, s := range pm.slots {
+		if s != nil && !s.IsClosed() && !pm.slotSuspect[i] {
 			healthy++
 		}
 	}
 	return healthy
+}
+
+func (pm *PoolManager) runLivenessLoop(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			_, evicted := pm.EvaluateLiveness(now)
+			for _, slotIdx := range evicted {
+				pm.logger.Warn("evicted dead Exit session due to inactivity", "slot", slotIdx)
+			}
+		}
+	}
+}
+
+// EvaluateLiveness checks all active slot sessions against SuspectAfter and DeadAfter:
+//   - Slots idle >= DeadAfter are closed and evicted so their supervisor reconnects.
+//   - Slots idle >= SuspectAfter are marked Suspect (excluded from HealthySessions while
+//     keeping existing streams alive).
+func (pm *PoolManager) EvaluateLiveness(now time.Time) (suspectCount int, evictedSlots []int) {
+	pm.mu.Lock()
+	cfg := pm.liveness
+	var toClose []mux.MuxSession
+	for i, s := range pm.slots {
+		if s == nil || s.IsClosed() {
+			pm.slotSuspect[i] = false
+			continue
+		}
+		tracker := pm.slotActivity[i]
+		if tracker == nil {
+			continue
+		}
+		idle := tracker.IdleFor(now)
+		if cfg.DeadAfter > 0 && idle >= cfg.DeadAfter {
+			toClose = append(toClose, s)
+			pm.slots[i] = nil
+			pm.slotActivity[i] = nil
+			pm.slotSuspect[i] = false
+			evictedSlots = append(evictedSlots, i)
+			continue
+		}
+		if cfg.SuspectAfter > 0 && idle >= cfg.SuspectAfter {
+			pm.slotSuspect[i] = true
+			suspectCount++
+		} else {
+			pm.slotSuspect[i] = false
+		}
+	}
+	pm.mu.Unlock()
+
+	for _, s := range toClose {
+		_ = s.Close()
+	}
+	return suspectCount, evictedSlots
+}
+
+// SlotActivity returns the ActivityTracker for slot idx (or nil if unconnected).
+func (pm *PoolManager) SlotActivity(idx int) *mux.ActivityTracker {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	if idx < 0 || idx >= len(pm.slotActivity) {
+		return nil
+	}
+	return pm.slotActivity[idx]
+}
+
+// IsSlotSuspect reports whether slot idx is currently marked Suspect.
+func (pm *PoolManager) IsSlotSuspect(idx int) bool {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	if idx < 0 || idx >= len(pm.slotSuspect) {
+		return false
+	}
+	return pm.slotSuspect[idx]
 }
 
 func (pm *PoolManager) runDialFailureSummary(ctx context.Context) {
@@ -286,10 +441,96 @@ func (pm *PoolManager) logSlotDisconnected(slotIdx, prev, curr int) {
 	}
 }
 
+func (pm *PoolManager) pickRotationAge() time.Duration {
+	pm.mu.RLock()
+	rot := pm.rotation
+	pm.mu.RUnlock()
+	if rot.MaxAge <= 0 {
+		return 0
+	}
+	if rot.MinAge >= rot.MaxAge {
+		return rot.MaxAge
+	}
+	return rot.MinAge + time.Duration(rand.Int64N(int64(rot.MaxAge-rot.MinAge)+1))
+}
+
+func (pm *PoolManager) pickStaggerDelay(slotIdx int) time.Duration {
+	if slotIdx == 0 {
+		return 0
+	}
+	pm.mu.RLock()
+	minD, maxD := pm.staggerMin, pm.staggerMax
+	pm.mu.RUnlock()
+	if maxD <= 0 {
+		return 0
+	}
+	if minD >= maxD {
+		return maxD
+	}
+	return minD + time.Duration(rand.Int64N(int64(maxD-minD)+1))
+}
+
+func extractTracker(sess mux.MuxSession) *mux.ActivityTracker {
+	if ap, ok := sess.(mux.ActivityProvider); ok {
+		if t := ap.ActivityTracker(); t != nil {
+			return t
+		}
+	}
+	return mux.NewActivityTracker()
+}
+
+func (pm *PoolManager) registerSlotSession(slotIdx int, sess mux.MuxSession) (prevHealthy, currHealthy int) {
+	tracker := extractTracker(sess)
+	pm.mu.Lock()
+	prevHealthy = pm.healthyCountLocked()
+	pm.slots[slotIdx] = sess
+	pm.slotActivity[slotIdx] = tracker
+	pm.slotSuspect[slotIdx] = false
+	currHealthy = pm.healthyCountLocked()
+	pm.mu.Unlock()
+	return prevHealthy, currHealthy
+}
+
+func (pm *PoolManager) drainRotatedSession(ctx context.Context, slotIdx int, oldSess mux.MuxSession, serveDone <-chan struct{}) {
+	defer pm.drainingPerSlot[slotIdx].Add(-1)
+	defer func() { _ = oldSess.Close() }()
+
+	ticker := time.NewTicker(defaultRotationDrainPoll)
+	defer ticker.Stop()
+
+	for {
+		if oldSess.IsClosed() || oldSess.NumStreams() == 0 {
+			_ = oldSess.Close()
+			<-serveDone
+			return
+		}
+		select {
+		case <-serveDone:
+			return
+		case <-ctx.Done():
+			_ = oldSess.Close()
+			<-serveDone
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
 func (pm *PoolManager) superviseSlot(ctx context.Context, slotIdx int) {
 	role := gtcrypto.RoleData
 	if slotIdx == 0 {
 		role = gtcrypto.RoleControl
+	}
+
+	// Stagger non-primary slots so all N connections do not dial simultaneously on startup.
+	if stagger := pm.pickStaggerDelay(slotIdx); stagger > 0 {
+		timer := time.NewTimer(stagger)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 	}
 
 	attempt := 0
@@ -341,27 +582,95 @@ func (pm *PoolManager) superviseSlot(ctx context.Context, slotIdx int) {
 		everConnected = true
 		connectedAt := time.Now()
 
-		pm.mu.Lock()
-		prevHealthy := pm.healthyCountLocked()
-		pm.slots[slotIdx] = sess
-		currHealthy := pm.healthyCountLocked()
-		pm.mu.Unlock()
-
+		prevHealthy, currHealthy := pm.registerSlotSession(slotIdx, sess)
 		pm.downWarned.Store(false)
 		pm.dialFailuresInWindow.Store(0)
 		pm.logSlotConnected(prevHealthy, currHealthy)
 
-		// Serve inbound streams on this slot until the session dies or ctx cancels.
-		if pm.serveFn != nil {
-			pm.serveFn(ctx, slotIdx, sess)
-		} else {
-			<-ctx.Done()
+		// Serve loop with optional graceful connection rotation.
+		for {
+			serveDone := make(chan struct{})
+			curSess := sess
+			go func() {
+				defer close(serveDone)
+				if pm.serveFn != nil {
+					pm.serveFn(ctx, slotIdx, curSess)
+				} else {
+					<-ctx.Done()
+				}
+			}()
+
+			rotAge := pm.pickRotationAge()
+			var rotTimer *time.Timer
+			var rotCh <-chan time.Time
+			if rotAge > 0 {
+				rotTimer = time.NewTimer(rotAge)
+				rotCh = rotTimer.C
+			}
+
+			rotated := false
+			for !rotated {
+				select {
+				case <-serveDone:
+					if rotTimer != nil {
+						rotTimer.Stop()
+					}
+					goto disconnected
+				case <-rotCh:
+					if ctx.Err() != nil || pm.draining.Load() {
+						<-serveDone
+						return
+					}
+					pm.mu.RLock()
+					maxDrain := pm.rotation.MaxDrainingPerSlot
+					pm.mu.RUnlock()
+					if maxDrain <= 0 {
+						maxDrain = defaultMaxDrainingPerSlot
+					}
+					if int(pm.drainingPerSlot[slotIdx].Load()) >= maxDrain {
+						retry := rotAge
+						if retry > 10*time.Second {
+							retry = 10 * time.Second
+						}
+						rotTimer.Reset(retry)
+						continue
+					}
+
+					newSess, dialErr := pm.dialFn(ctx, slotIdx, role)
+					if dialErr != nil {
+						pm.logger.Debug("exit slot rotation dial failed; keeping current session",
+							"slot", slotIdx, "err", dialErr)
+						rotTimer.Reset(ComputeBackoff(0, pm.backoff, nil))
+						continue
+					}
+
+					// Register the fresh session first, then drain the old session cleanly.
+					pm.registerSlotSession(slotIdx, newSess)
+					pm.rotationCount.Add(1)
+					pm.drainingPerSlot[slotIdx].Add(1)
+					oldSess := curSess
+					oldDone := serveDone
+					pm.wg.Add(1)
+					go func() {
+						defer pm.wg.Done()
+						pm.drainRotatedSession(ctx, slotIdx, oldSess, oldDone)
+					}()
+
+					pm.logger.Debug("rotated exit pool session gracefully", "slot", slotIdx)
+					sess = newSess
+					connectedAt = time.Now()
+					rotated = true
+				}
+			}
 		}
 
+	disconnected:
 		pm.mu.Lock()
 		prevHealthy = pm.healthyCountLocked()
 		if pm.slots[slotIdx] == sess {
 			pm.slots[slotIdx] = nil
+			pm.slotActivity[slotIdx] = nil
+			pm.slotSuspect[slotIdx] = false
 		}
 		currHealthy = pm.healthyCountLocked()
 		pm.mu.Unlock()
@@ -394,13 +703,13 @@ func (pm *PoolManager) TargetPoolSize() int {
 	return pm.size
 }
 
-// HealthySessions implements SessionProvider.
+// HealthySessions implements SessionProvider, excluding closed and Suspect slots.
 func (pm *PoolManager) HealthySessions() []mux.MuxSession {
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
 	out := make([]mux.MuxSession, 0, pm.size)
-	for _, s := range pm.slots {
-		if s != nil && !s.IsClosed() {
+	for i, s := range pm.slots {
+		if s != nil && !s.IsClosed() && !pm.slotSuspect[i] {
 			out = append(out, s)
 		}
 	}
@@ -417,7 +726,7 @@ func (pm *PoolManager) SlotSession(idx int) mux.MuxSession {
 	return pm.slots[idx]
 }
 
-// Stats returns a live snapshot of pool health, total slots, reconnect count, and last error.
+// Stats returns a live snapshot of pool health, total slots, reconnect count, rotation count, and last error.
 func (pm *PoolManager) Stats() PoolManagerStats {
 	pm.mu.RLock()
 	healthy := pm.healthyCountLocked()
@@ -428,6 +737,7 @@ func (pm *PoolManager) Stats() PoolManagerStats {
 		HealthyCount:   healthy,
 		TotalSlots:     pm.size,
 		ReconnectCount: pm.reconnectCount.Load(),
+		RotationCount:  pm.rotationCount.Load(),
 		LastError:      lastErr,
 	}
 }
@@ -455,6 +765,8 @@ func (pm *PoolManager) Close() {
 		if s != nil {
 			all = append(all, s)
 			pm.slots[i] = nil
+			pm.slotActivity[i] = nil
+			pm.slotSuspect[i] = false
 		}
 	}
 	pm.mu.Unlock()

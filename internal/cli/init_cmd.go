@@ -144,7 +144,7 @@ func newInitExitCmd() *cobra.Command {
 	cmd.Flags().IntVar(&poolSize, "pool-size", 4, "number of persistent tunnel connections in the pool")
 	cmd.Flags().StringVar(&fingerprint, "fingerprint", "chrome", "uTLS ClientHello fingerprint (chrome|firefox|safari|randomized)")
 	cmd.Flags().StringVar(&tlsEngine, "tls-engine", config.TLSEngineUTLS, "TLS client engine (utls|stdlib)")
-	cmd.Flags().StringVar(&mux, "mux", config.MuxSmux, "multiplexer engine (smux|h2)")
+	cmd.Flags().StringVar(&mux, "mux", config.MuxSmux, "multiplexer engine (smux)")
 	cmd.Flags().StringVarP(&outPath, "out", "o", config.DefaultExitConfigPath, "output YAML file path")
 	_ = cmd.MarkFlagRequired("token")
 

@@ -10,7 +10,7 @@ import (
 )
 
 func TestMuxBackends_ConcurrentStreamsHalfCloseAndCounts(t *testing.T) {
-	for _, engine := range []string{EngineSmux, EngineH2} {
+	for _, engine := range []string{EngineSmux} {
 		t.Run(engine, func(t *testing.T) {
 			c1, c2 := net.Pipe()
 			t.Cleanup(func() {
@@ -125,7 +125,7 @@ func TestMuxBackends_ConcurrentStreamsHalfCloseAndCounts(t *testing.T) {
 }
 
 func TestMuxBackends_BidirectionalAndNumStreams(t *testing.T) {
-	for _, engine := range []string{EngineSmux, EngineH2} {
+	for _, engine := range []string{EngineSmux} {
 		t.Run(engine, func(t *testing.T) {
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {

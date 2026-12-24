@@ -142,3 +142,12 @@ func TestDialTLS_RealECHInterop_StdlibAndUTLS(t *testing.T) {
 		})
 	}
 }
+
+func TestUTLSRandomizedConsistentPerProcess(t *testing.T) {
+	first := processRandomizedHelloID()
+	for i := 0; i < 10; i++ {
+		if got := processRandomizedHelloID(); got != first {
+			t.Fatalf("randomized profile changed across calls: got %v, want %v", got, first)
+		}
+	}
+}

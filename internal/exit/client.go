@@ -83,12 +83,26 @@ func NewClient(cfg *config.ExitConfig, logger *slog.Logger) (*Client, error) {
 		TLSEngine:           cfg.TLS.Engine,
 		DialSummaryInterval: defaultDialSummaryInterval,
 	})
+	c.pool.SetLiveness(LivenessConfig{
+		SuspectAfter: cfg.Resilience.SuspectAfter.Std(),
+		DeadAfter:    cfg.Resilience.DeadAfter.Std(),
+	})
+	c.pool.SetRotation(RotationConfig{
+		MinAge:             cfg.Pool.RotationMinAge.Std(),
+		MaxAge:             cfg.Pool.RotationMaxAge.Std(),
+		MaxDrainingPerSlot: defaultMaxDrainingPerSlot,
+	})
+	c.pool.SetStagger(100*time.Millisecond, 500*time.Millisecond)
 	c.control = NewControlClient(
 		c.pool,
 		c.forwarder,
 		cfg.Resilience.HeartbeatInterval.Std(),
 		cfg.Resilience.HeartbeatTimeout.Std(),
 		logger,
+	)
+	c.control.SetHeartbeatRange(
+		cfg.Resilience.HeartbeatMinInterval.Std(),
+		cfg.Resilience.HeartbeatMaxInterval.Std(),
 	)
 	c.adminSrv = admin.NewServer(cfg.Server.AdminSocket, c.Status)
 	return c, nil
@@ -275,18 +289,21 @@ func (c *Client) dialSlot(ctx context.Context, _ int, role byte) (mux.MuxSession
 		return nil, fmt.Errorf("EKM-HMAC client handshake: %w", err)
 	}
 
-	sess, err := mux.NewClient(tlsConn, mux.Config{
+	activity := mux.NewActivityTracker()
+	actConn := mux.WrapActivityConn(tlsConn, activity)
+	sess, err := mux.NewClient(actConn, mux.Config{
 		Engine:            c.cfg.Pool.Mux,
 		KeepAliveInterval: c.cfg.Resilience.SmuxKeepaliveInterval.Std(),
 		KeepAliveTimeout:  c.cfg.Resilience.SmuxKeepaliveTimeout.Std(),
 		MaxReceiveBuffer:  c.cfg.Performance.SmuxMaxRecvBuffer,
 		MaxStreamBuffer:   c.cfg.Performance.SmuxMaxStreamBuffer,
+		MaxFrameSize:      c.cfg.Performance.SmuxMaxFrameSize,
 	})
 	if err != nil {
 		_ = tlsConn.Close()
 		return nil, err
 	}
-	return sess, nil
+	return mux.WithActivity(sess, activity), nil
 }
 
 func (c *Client) serveSlot(ctx context.Context, _ int, sess mux.MuxSession) {

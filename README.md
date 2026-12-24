@@ -18,17 +18,33 @@ Install a specific version or into a custom directory (no `sudo` required):
 curl -fsSL https://raw.githubusercontent.com/sahmadiut/gotunnel/main/install.sh | VERSION=v0.1.0 INSTALL_DIR=$HOME/.local/bin bash
 ```
 
+### Offline Installation (Local Archive)
+
+If the target server cannot reach GitHub Releases directly, copy the release archive (`gotunnel_<version>_linux_<arch>.tar.gz`, and optionally `checksums.txt` in the same directory) onto the server and install offline:
+
+```bash
+bash install.sh --file /path/to/gotunnel_v0.1.0_linux_amd64.tar.gz
+```
+
+You can also pass the path via `LOCAL_FILE`:
+
+```bash
+LOCAL_FILE=/path/to/gotunnel_v0.1.0_linux_amd64.tar.gz INSTALL_DIR=$HOME/.local/bin bash install.sh
+```
+
+If a sibling `checksums.txt` exists in the same directory as the archive, `install.sh` automatically verifies the SHA-256 checksum before installing; otherwise it extracts and installs directly.
+
 ## Architecture & Key Features
 
 - **Single Binary (`gotunnel`)**: Runs as `edge`, `exit`, or auto-detected `run`, plus `init`, `token`, `status`, and `version`.
-- **Static Out-of-Band ECH + uTLS**: Zero DNS dependency for ECH; supports `utls` (`chrome`, `firefox`, `safari`, `randomized`) and Go `stdlib` TLS 1.3.
+- **Static Out-of-Band ECH + uTLS**: Zero DNS dependency for ECH; supports `utls` (`chrome`, `firefox`, `safari`, or a process-consistent `randomized` profile) and Go `stdlib` TLS 1.3.
 - **1-RTT EKM-HMAC Mutual Auth**: Binds authentication directly to the TLS 1.3 handshake via RFC 5705 `ExportKeyingMaterial`, protected by a 64-shard bounded replay nonce cache.
 - **Two-Stage Decoy Routing**:
   - **Stage 1 (L4)**: Non-TLS or non-ECH probes splice directly at the TCP layer to a real TLS decoy (`decoy.tls_addr`).
   - **Stage 2 (Silent HTTP Fallback)**: GREASE/invalid ECH, mismatched inner SNI, or failed HMAC silently replay to `decoy.http_upstream` with zero error leaks.
-- **Multiplexed Pool & Zero-Alloc Relay**: Supports `smux` v2 (default) and `h2` over a supervised multi-connection pool with 32 KiB `sync.Pool` bidirectional relay buffers and a 6-byte binary stream header.
+- **Multiplexed Pool & Zero-Alloc Relay**: Uses `smux` v2 (8 MiB receive window, 1 MiB per-stream window, 32 KiB max frame size) over a supervised, staggered-dial multi-connection pool with 32 KiB `sync.Pool` bidirectional relay buffers, clean TCP half-close propagation with idle timeout, and a 6-byte binary stream header.
 - **First-Class Port Ranges & PROXY Protocol v2**: Single ports, contiguous 1:1 ranges, shifted ranges, many-to-one fan-in, `exclude_ports`, Exit-side `target_overrides`, and optional PROXY protocol v2 headers.
-- **Self-Healing Resilience**: Event-driven zero-polling `GraceQueue` on Edge, per-slot Exponential Backoff + Full Jitter with 5s Healthy Reset on Exit, automatic control channel failover, graceful `Drain` on `SIGTERM`/`SIGINT`, and local Unix socket observability (`gotunnel status`).
+- **Anti-DPI & Self-Healing Resilience**: Two-stage per-session liveness (`Suspect`/`Dead`), randomized control heartbeats with random padding, graceful background connection rotation, event-driven zero-polling `GraceQueue` on Edge, per-slot Exponential Backoff + Full Jitter with 5s Healthy Reset on Exit, anti-abuse connection caps (`limits`), graceful `Drain` on `SIGTERM`/`SIGINT`, and local Unix socket observability (`gotunnel status`).
 
 ## Quickstart
 
@@ -72,7 +88,6 @@ gotunnel init exit \
   --pool-size 8 \
   --fingerprint chrome \
   --tls-engine utls \
-  --mux smux \
   --out /etc/gotunnel/exit.yaml
 ```
 
@@ -157,22 +172,29 @@ forwards:
 
 | CLI Flag | YAML Key | Description |
 | :--- | :--- | :--- |
-| `--pool-size` | `pool.size` | Number of persistent multiplexed tunnel connections kept open to Edge. Recommended ranges: **`4–6`** for light/personal traffic, **`8–12`** for medium or busy multi-user servers, **`12–16`** for heavy throughput or high-latency links. |
-| `--mux` | `pool.mux` | Stream multiplexer engine: **`smux`** (default; lowest overhead, high throughput, built-in keepalives) or **`h2`** (HTTP/2 framing; useful if an intermediary inspects or shapes non-HTTP/2 traffic). Must match Edge's `pool.mux`. |
+| `--pool-size` | `pool.size` | Number of persistent multiplexed tunnel connections kept open to Edge (slot 0 dials immediately; remaining slots stagger by 100–500 ms). Recommended ranges: **`4–6`** for light/personal traffic, **`8–12`** for medium or busy multi-user servers, **`12–16`** for heavy throughput or high-latency links. |
+| `--mux` | `pool.mux` | Stream multiplexer engine: **`smux`** (smux v2; 8 MiB receive window, 1 MiB stream window, 32 KiB max frame size). |
+| *(config)* | `pool.rotation_min_age` / `rotation_max_age` | Graceful background connection rotation window (defaults `20m`–`60m`; set both to `0s` to disable). Dials a fresh replacement first and drains the old session without interrupting active streams. |
 | `--tls-engine` | `tls.engine` | **`utls`** (default; mimics real browser TLS fingerprints) or **`stdlib`** (Go standard library TLS 1.3; simpler fallback if a specific uTLS fingerprint ever has compatibility issues). |
-| `--fingerprint` | `tls.fingerprint` | Browser ClientHello fingerprint used when `tls.engine: utls`: `chrome` (default), `firefox`, `safari`, or `randomized`. |
+| `--fingerprint` | `tls.fingerprint` | Browser ClientHello fingerprint used when `tls.engine: utls`: `chrome` (default), `firefox`, `safari`, or `randomized` (selects one browser profile at startup and keeps it consistent for the process lifetime). |
 | *(auto-set)* | `tls.insecure_skip_verify` | Defaults to `true` in `gotunnel init exit` because `gotunnel init edge` generates a self-signed certificate for `inner_sni`. **Why this is safe:** peer authenticity is still cryptographically enforced by static out-of-band ECH keys and 1-RTT RFC 5705 EKM-bound HMAC-SHA256 mutual authentication using the shared secret—an attacker without the secret cannot complete a session. Set to `false` only if you install a CA-trusted certificate for `inner_sni`. |
 
-### Resilience Parameters (`resilience` on Edge & Exit)
+### Resilience & Anti-Abuse Limits (`resilience` & `limits`)
 
 | YAML Key | Default | Description |
 | :--- | :--- | :--- |
-| `grace_period` | `10s` *(Edge)* | How long Edge holds newly arrived inbound client connections in `GraceQueue` while waiting for Exit to reconnect before dropping them. |
-| `grace_queue_size` | `256` *(Edge)* | Maximum number of pending inbound client connections queued during a temporary disconnect. |
-| `tcp_user_timeout` | `30s` | Linux `TCP_USER_TIMEOUT` for fast detection of dead/blackholed TCP sockets. |
-| `tcp_keepalive_idle` / `interval` / `count` | `15s` / `5s` / `3` | OS-level TCP keepalive probes to prevent NAT/firewall idle timeouts. |
-| `smux_keepalive_interval` / `timeout` | `10s` / `30s` | Multiplexer-layer keepalive pings and dead-session timeout. |
-| `heartbeat_interval` / `timeout` | `5s` / `15s` | Control-channel ping/pong interval and failover timeout. |
+| `resilience.suspect_after` | `8s` | Stops assigning new streams to a quiet session while keeping existing streams alive (recovers immediately on any inbound traffic). |
+| `resilience.dead_after` | `25s` | Closes and evicts a session with no inbound activity for this duration. |
+| `resilience.heartbeat_min_interval` / `max_interval` | `2s` / `5s` | Randomized control-channel heartbeat interval (each ping/pong includes random padding bytes). |
+| `resilience.grace_period` | `10s` *(Edge)* | How long Edge holds newly arrived inbound client connections in `GraceQueue` while waiting for Exit to reconnect before dropping them. |
+| `resilience.grace_queue_size` | `256` *(Edge)* | Maximum number of pending inbound client connections queued during a temporary disconnect. |
+| `resilience.tcp_user_timeout` | `30s` | Linux `TCP_USER_TIMEOUT` for detecting dead/blackholed TCP sockets without false drops on lossy links. |
+| `resilience.tcp_keepalive_idle` / `interval` / `count` | `15s` / `5s` / `3` | OS-level TCP keepalive probes to prevent NAT/firewall idle timeouts. |
+| `resilience.smux_keepalive_interval` / `timeout` | `10s` / `30s` | Multiplexer-layer keepalive pings and dead-session timeout (always aligned at or above `dead_after + 5s`). |
+| `auth.max_clock_skew` | `120s` *(Edge)* | Allowed clock drift between Edge and Exit for EKM-HMAC handshake timestamps. |
+| `limits.max_unauth_conns` | `64` *(Edge)* | Maximum concurrent unauthenticated / decoy-probing connections on Edge's tunnel port. |
+| `limits.max_conns_per_port` | `2048` *(Edge)* | Maximum concurrent inbound client connections per forwarded listen port. |
+| `limits.max_conns_per_ip` | `128` *(Edge)* | Maximum concurrent inbound client connections per source IP (`0` disables the per-IP cap). |
 
 See `configs/edge.example.yaml` and `configs/exit.example.yaml` for complete annotated configuration files.
 

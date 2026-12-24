@@ -9,12 +9,12 @@ import (
 
 const (
 	EngineSmux = "smux"
-	EngineH2   = "h2"
 
 	DefaultKeepAliveInterval = 10 * time.Second
 	DefaultKeepAliveTimeout  = 30 * time.Second
-	DefaultMaxReceiveBuffer  = 4 * 1024 * 1024
-	DefaultMaxStreamBuffer   = 2 * 1024 * 1024
+	DefaultMaxReceiveBuffer  = 8 * 1024 * 1024 // 8 MiB
+	DefaultMaxStreamBuffer   = 1 * 1024 * 1024 // 1 MiB
+	DefaultMaxFrameSize      = 32768           // 32 KiB
 )
 
 // MuxStream represents a single multiplexed bidirectional byte stream.
@@ -36,13 +36,14 @@ type MuxSession interface {
 	Close() error
 }
 
-// Config configures a multiplexer session (smux or h2).
+// Config configures a smux v2 multiplexer session.
 type Config struct {
 	Engine            string
 	KeepAliveInterval time.Duration
 	KeepAliveTimeout  time.Duration
 	MaxReceiveBuffer  int
 	MaxStreamBuffer   int
+	MaxFrameSize      int
 }
 
 func (c Config) withDefaults() Config {
@@ -61,31 +62,30 @@ func (c Config) withDefaults() Config {
 	if c.MaxStreamBuffer <= 0 {
 		c.MaxStreamBuffer = DefaultMaxStreamBuffer
 	}
+	if c.MaxFrameSize <= 0 {
+		c.MaxFrameSize = DefaultMaxFrameSize
+	}
 	return c
 }
 
-// NewClient wraps conn in a client-side MuxSession using the configured engine ("smux" or "h2").
+// NewClient wraps conn in a client-side smux v2 MuxSession.
 func NewClient(conn net.Conn, cfg Config) (MuxSession, error) {
 	cfg = cfg.withDefaults()
 	switch strings.ToLower(strings.TrimSpace(cfg.Engine)) {
 	case EngineSmux:
 		return newSmuxClient(conn, cfg)
-	case EngineH2:
-		return newH2Client(conn, cfg)
 	default:
-		return nil, fmt.Errorf("unsupported mux engine %q (must be smux or h2)", cfg.Engine)
+		return nil, fmt.Errorf("unsupported mux engine %q (must be smux)", cfg.Engine)
 	}
 }
 
-// NewServer wraps conn in a server-side MuxSession using the configured engine ("smux" or "h2").
+// NewServer wraps conn in a server-side smux v2 MuxSession.
 func NewServer(conn net.Conn, cfg Config) (MuxSession, error) {
 	cfg = cfg.withDefaults()
 	switch strings.ToLower(strings.TrimSpace(cfg.Engine)) {
 	case EngineSmux:
 		return newSmuxServer(conn, cfg)
-	case EngineH2:
-		return newH2Server(conn, cfg)
 	default:
-		return nil, fmt.Errorf("unsupported mux engine %q (must be smux or h2)", cfg.Engine)
+		return nil, fmt.Errorf("unsupported mux engine %q (must be smux)", cfg.Engine)
 	}
 }

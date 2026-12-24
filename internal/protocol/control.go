@@ -49,6 +49,7 @@ type HeartbeatPayload struct {
 	Seq     uint64 `json:"seq"`
 	SentAt  int64  `json:"sent_at_ns"`
 	RoleTag string `json:"role_tag,omitempty"`
+	Padding string `json:"pad,omitempty"`
 }
 
 // HeartbeatAckPayload echoes HeartbeatPayload timestamps for RTT calculation.

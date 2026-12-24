@@ -2,9 +2,12 @@ package exit
 
 import (
 	"context"
+	crand "crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,11 +25,13 @@ type SessionProvider interface {
 // ControlClient maintains a dedicated Control Stream over one healthy pooled session,
 // automatically failing over to another healthy session if the active control session drops.
 type ControlClient struct {
-	provider          SessionProvider
-	forwarder         *Forwarder
-	heartbeatInterval time.Duration
-	heartbeatTimeout  time.Duration
-	logger            *slog.Logger
+	provider             SessionProvider
+	forwarder            *Forwarder
+	heartbeatInterval    time.Duration
+	heartbeatMinInterval time.Duration
+	heartbeatMaxInterval time.Duration
+	heartbeatTimeout     time.Duration
+	logger               *slog.Logger
 
 	mu             sync.RWMutex
 	activeSession  mux.MuxSession
@@ -58,13 +63,58 @@ func NewControlClient(
 		logger = slog.Default()
 	}
 	return &ControlClient{
-		provider:          provider,
-		forwarder:         forwarder,
-		heartbeatInterval: heartbeatInterval,
-		heartbeatTimeout:  heartbeatTimeout,
-		logger:            logger,
-		syncedOnceCh:      make(chan struct{}),
+		provider:             provider,
+		forwarder:            forwarder,
+		heartbeatInterval:    heartbeatInterval,
+		heartbeatMinInterval: heartbeatInterval,
+		heartbeatMaxInterval: heartbeatInterval,
+		heartbeatTimeout:     heartbeatTimeout,
+		logger:               logger,
+		syncedOnceCh:         make(chan struct{}),
 	}
+}
+
+// SetHeartbeatRange configures randomized control heartbeat intervals within [min, max].
+func (c *ControlClient) SetHeartbeatRange(minInterval, maxInterval time.Duration) {
+	if minInterval <= 0 && maxInterval <= 0 {
+		return
+	}
+	if minInterval <= 0 {
+		minInterval = maxInterval
+	}
+	if maxInterval < minInterval {
+		maxInterval = minInterval
+	}
+	c.mu.Lock()
+	c.heartbeatMinInterval = minInterval
+	c.heartbeatMaxInterval = maxInterval
+	c.mu.Unlock()
+}
+
+func (c *ControlClient) nextHeartbeatDelay() time.Duration {
+	c.mu.RLock()
+	minD := c.heartbeatMinInterval
+	maxD := c.heartbeatMaxInterval
+	fallback := c.heartbeatInterval
+	c.mu.RUnlock()
+	if minD <= 0 {
+		minD = fallback
+	}
+	if maxD < minD {
+		maxD = minD
+	}
+	if maxD == minD {
+		return minD
+	}
+	return minD + time.Duration(rand.Int64N(int64(maxD-minD)+1))
+}
+
+func randomHeartbeatPadding() string {
+	// 8..40 random bytes so heartbeat frames do not have a fixed packet length signature.
+	n := 8 + rand.IntN(33)
+	buf := make([]byte, n)
+	_, _ = crand.Read(buf)
+	return base64.RawURLEncoding.EncodeToString(buf)
 }
 
 // SetOnDrain registers an optional callback invoked when Edge sends MsgDrain.
@@ -216,14 +266,14 @@ func (c *ControlClient) runControlStream(ctx context.Context, stream mux.MuxStre
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		ticker := time.NewTicker(c.heartbeatInterval)
-		defer ticker.Stop()
+		timer := time.NewTimer(c.nextHeartbeatDelay())
+		defer timer.Stop()
 
 		for {
 			select {
 			case <-streamCtx.Done():
 				return
-			case <-ticker.C:
+			case <-timer.C:
 				if time.Since(time.Unix(0, lastAckNano.Load())) > c.heartbeatTimeout {
 					c.logger.Warn("control channel heartbeat timed out; triggering failover")
 					cancel()
@@ -232,8 +282,9 @@ func (c *ControlClient) runControlStream(ctx context.Context, stream mux.MuxStre
 
 				seq := hbSeq.Add(1)
 				if err := writeFrame(protocol.MsgHeartbeat, protocol.HeartbeatPayload{
-					Seq:    seq,
-					SentAt: time.Now().UnixNano(),
+					Seq:     seq,
+					SentAt:  time.Now().UnixNano(),
+					Padding: randomHeartbeatPadding(),
 				}); err != nil {
 					cancel()
 					return
@@ -246,6 +297,7 @@ func (c *ControlClient) runControlStream(ctx context.Context, stream mux.MuxStre
 					ActiveStreams:   c.forwarder.ActiveStreams.Load(),
 					SmoothedRTTMs:   c.SmoothedRTTMs(),
 				})
+				timer.Reset(c.nextHeartbeatDelay())
 			}
 		}
 	}()

@@ -17,17 +17,31 @@ var ErrNoHealthySessions = errors.New("no healthy tunnel sessions available")
 type PooledSession struct {
 	ID            string
 	Session       mux.MuxSession
+	Activity      *mux.ActivityTracker
 	ActiveStreams atomic.Int64
 	Draining      atomic.Bool
+	Suspect       atomic.Bool
 	CreatedAt     time.Time
+}
+
+// LastInbound returns the most recent inbound activity time for this session (falling back to CreatedAt).
+func (ps *PooledSession) LastInbound() time.Time {
+	if ps.Activity != nil {
+		if ts := ps.Activity.LastInbound(); !ts.IsZero() {
+			return ts
+		}
+	}
+	return ps.CreatedAt
 }
 
 // SessionPool maintains all live Exit mux sessions on Edge and routes streams to the least-loaded healthy session.
 type SessionPool struct {
-	mu       sync.RWMutex
-	sessions map[string]*PooledSession
-	readyCh  chan struct{}
-	onReady  func()
+	mu           sync.RWMutex
+	sessions     map[string]*PooledSession
+	readyCh      chan struct{}
+	onReady      func()
+	suspectAfter time.Duration
+	deadAfter    time.Duration
 }
 
 // NewSessionPool creates an empty SessionPool.
@@ -68,6 +82,14 @@ func (p *SessionPool) AddSession(ps *PooledSession) (prevCount, newCount int) {
 	}
 	if ps.CreatedAt.IsZero() {
 		ps.CreatedAt = time.Now()
+	}
+	if ps.Activity == nil {
+		if ap, ok := ps.Session.(mux.ActivityProvider); ok {
+			ps.Activity = ap.ActivityTracker()
+		} else {
+			ps.Activity = mux.NewActivityTracker()
+			ps.Activity.TouchAt(ps.CreatedAt)
+		}
 	}
 	p.mu.Lock()
 	prevCount = p.liveCountLocked()
@@ -135,7 +157,7 @@ func (p *SessionPool) AcquireLeastLoaded() (*PooledSession, error) {
 			delete(p.sessions, id)
 			continue
 		}
-		if ps.Draining.Load() {
+		if ps.Draining.Load() || ps.Suspect.Load() {
 			continue
 		}
 		load := ps.ActiveStreams.Load()
@@ -204,4 +226,49 @@ func (p *SessionPool) CloseAll() {
 			_ = ps.Session.Close()
 		}
 	}
+}
+
+// SetLivenessThresholds configures the two-stage liveness thresholds (Suspect and Dead).
+func (p *SessionPool) SetLivenessThresholds(suspectAfter, deadAfter time.Duration) {
+	p.mu.Lock()
+	p.suspectAfter = suspectAfter
+	p.deadAfter = deadAfter
+	p.mu.Unlock()
+}
+
+// EvaluateLiveness inspects every registered session's inbound activity relative to now:
+//   - Sessions idle >= deadAfter are closed and evicted from the pool.
+//   - Sessions idle >= suspectAfter are marked Suspect (excluded from new stream assignment
+//     while existing streams stay alive).
+//   - Active sessions clear their Suspect flag automatically.
+func (p *SessionPool) EvaluateLiveness(now time.Time) (suspectCount int, evicted []*PooledSession) {
+	p.mu.Lock()
+	suspectAfter := p.suspectAfter
+	deadAfter := p.deadAfter
+	for id, ps := range p.sessions {
+		if ps.Session == nil || ps.Session.IsClosed() {
+			delete(p.sessions, id)
+			continue
+		}
+		idle := now.Sub(ps.LastInbound())
+		if deadAfter > 0 && idle >= deadAfter {
+			delete(p.sessions, id)
+			evicted = append(evicted, ps)
+			continue
+		}
+		if suspectAfter > 0 && idle >= suspectAfter {
+			ps.Suspect.Store(true)
+			suspectCount++
+		} else {
+			ps.Suspect.Store(false)
+		}
+	}
+	p.mu.Unlock()
+
+	for _, ps := range evicted {
+		if ps.Session != nil {
+			_ = ps.Session.Close()
+		}
+	}
+	return suspectCount, evicted
 }

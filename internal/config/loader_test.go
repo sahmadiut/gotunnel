@@ -73,7 +73,7 @@ auth:
   secret: "c2VjcmV0LWtleQ=="
 pool:
   size: 6
-  mux: "h2"
+  mux: "smux"
   dial_timeout: "10s"
 `
 	tmp := filepath.Join(t.TempDir(), "exit.yaml")
@@ -89,7 +89,7 @@ pool:
 	if !ok {
 		t.Fatalf("expected *ExitConfig, got %T", rawCfg)
 	}
-	if cfg.Pool.Size != 6 || cfg.Pool.Mux != MuxH2 {
+	if cfg.Pool.Size != 6 || cfg.Pool.Mux != MuxSmux {
 		t.Errorf("unexpected pool config: %+v", cfg.Pool)
 	}
 	if cfg.Pool.DialTimeout.Std() != 10*time.Second {

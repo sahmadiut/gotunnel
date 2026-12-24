@@ -12,7 +12,6 @@ const (
 	ModeExit = "exit"
 
 	MuxSmux = "smux"
-	MuxH2   = "h2"
 
 	TLSEngineUTLS   = "utls"
 	TLSEngineStdlib = "stdlib"
@@ -85,6 +84,7 @@ type EdgeConfig struct {
 	Forwards    []ForwardRuleConfig   `yaml:"forwards"`
 	Pool        EdgePoolConfig        `yaml:"pool"`
 	Resilience  ResilienceConfig      `yaml:"resilience"`
+	Limits      EdgeLimitsConfig      `yaml:"limits,omitempty"`
 	Performance EdgePerformanceConfig `yaml:"performance"`
 	Logging     LoggingConfig         `yaml:"logging"`
 }
@@ -145,10 +145,18 @@ type EdgePoolConfig struct {
 }
 
 // EdgePerformanceConfig configures buffer sizes and listener caps on Edge.
+// EdgeLimitsConfig configures anti-abuse connection caps on Edge.
+type EdgeLimitsConfig struct {
+	MaxUnauthConns  int `yaml:"max_unauth_conns,omitempty"`
+	MaxConnsPerPort int `yaml:"max_conns_per_port,omitempty"`
+	MaxConnsPerIP   int `yaml:"max_conns_per_ip,omitempty"`
+}
+
 type EdgePerformanceConfig struct {
 	CopyBufferSize      int `yaml:"copy_buffer_size"`
 	SmuxMaxRecvBuffer   int `yaml:"smux_max_recv_buffer"`
 	SmuxMaxStreamBuffer int `yaml:"smux_max_stream_buffer"`
+	SmuxMaxFrameSize    int `yaml:"smux_max_frame_size,omitempty"`
 	MaxTotalListeners   int `yaml:"max_total_listeners"`
 }
 
@@ -195,6 +203,8 @@ type ExitPoolConfig struct {
 	ReconnectMinBackoff Duration `yaml:"reconnect_min_backoff"`
 	ReconnectMaxBackoff Duration `yaml:"reconnect_max_backoff"`
 	ReconnectMultiplier float64  `yaml:"reconnect_multiplier"`
+	RotationMinAge      Duration `yaml:"rotation_min_age,omitempty"`
+	RotationMaxAge      Duration `yaml:"rotation_max_age,omitempty"`
 }
 
 // TargetOverride allows an Exit node to override the dial target for a named forwarding rule.
@@ -210,6 +220,7 @@ type ExitPerformanceConfig struct {
 	CopyBufferSize      int `yaml:"copy_buffer_size"`
 	SmuxMaxRecvBuffer   int `yaml:"smux_max_recv_buffer"`
 	SmuxMaxStreamBuffer int `yaml:"smux_max_stream_buffer"`
+	SmuxMaxFrameSize    int `yaml:"smux_max_frame_size,omitempty"`
 }
 
 // ResilienceConfig configures TCP keepalive/timeout, smux keepalive, heartbeats, and grace queue.
@@ -221,7 +232,11 @@ type ResilienceConfig struct {
 	SmuxKeepaliveInterval Duration `yaml:"smux_keepalive_interval"`
 	SmuxKeepaliveTimeout  Duration `yaml:"smux_keepalive_timeout"`
 	HeartbeatInterval     Duration `yaml:"heartbeat_interval"`
+	HeartbeatMinInterval  Duration `yaml:"heartbeat_min_interval,omitempty"`
+	HeartbeatMaxInterval  Duration `yaml:"heartbeat_max_interval,omitempty"`
 	HeartbeatTimeout      Duration `yaml:"heartbeat_timeout"`
+	SuspectAfter          Duration `yaml:"suspect_after,omitempty"`
+	DeadAfter             Duration `yaml:"dead_after,omitempty"`
 	GracePeriod           Duration `yaml:"grace_period,omitempty"`
 	GraceQueueSize        int      `yaml:"grace_queue_size,omitempty"`
 }

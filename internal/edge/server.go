@@ -18,17 +18,19 @@ import (
 
 // Server orchestrates the Edge TunnelListener, SessionPool, ControlServer, ForwardManager, and AdminServer.
 type Server struct {
-	cfg       *config.EdgeConfig
-	rules     []config.ResolvedForwardRule
-	pool      *SessionPool
-	control   *ControlServer
-	tunnel    *TunnelListener
-	forward   *ForwardManager
-	adminSrv  *admin.Server
-	logger    *slog.Logger
-	startedAt time.Time
-	version   string
-	commit    string
+	cfg            *config.EdgeConfig
+	rules          []config.ResolvedForwardRule
+	pool           *SessionPool
+	control        *ControlServer
+	tunnel         *TunnelListener
+	forward        *ForwardManager
+	adminSrv       *admin.Server
+	logger         *slog.Logger
+	startedAt      time.Time
+	version        string
+	commit         string
+	livenessCancel context.CancelFunc
+	livenessDone   chan struct{}
 
 	shutdownOnce sync.Once
 }
@@ -48,6 +50,7 @@ func NewServer(cfg *config.EdgeConfig, tlsCfg *tls.Config, logger *slog.Logger) 
 	}
 
 	pool := NewSessionPool()
+	pool.SetLivenessThresholds(cfg.Resilience.SuspectAfter.Std(), cfg.Resilience.DeadAfter.Std())
 	control := NewControlServer(rules, logger)
 	tunnel, err := NewTunnelListener(cfg, tlsCfg, pool, control, logger)
 	if err != nil {
@@ -186,6 +189,7 @@ func (s *Server) StartListeners(ctx context.Context) (net.Addr, error) {
 				"socket", s.adminSrv.SocketPath(), "err", err)
 		}
 	}
+	s.startLivenessLoop()
 	s.logStartupSummary(tunnelAddr.String())
 	return tunnelAddr, nil
 }
@@ -233,10 +237,51 @@ func (s *Server) Shutdown() {
 		_ = s.tunnel.Close()
 		s.pool.CloseAll()
 		s.tunnel.CancelConnections()
+		s.stopLivenessLoop()
 		if s.adminSrv != nil {
 			_ = s.adminSrv.Close()
 		}
 		s.logger.Info("GoTunnel Edge stopped")
 		s.logger.Info(logging.RunSeparator)
 	})
+}
+
+func (s *Server) startLivenessLoop() {
+	if s.cfg.Resilience.SuspectAfter.Std() <= 0 && s.cfg.Resilience.DeadAfter.Std() <= 0 {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	s.livenessCancel = cancel
+	s.livenessDone = done
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				_, evicted := s.pool.EvaluateLiveness(now)
+				for _, ps := range evicted {
+					s.logger.Warn("evicted dead Exit session due to inactivity",
+						"session_id", ps.ID,
+						"dead_after", s.cfg.Resilience.DeadAfter.Std().String(),
+					)
+				}
+			}
+		}
+	}()
+}
+
+func (s *Server) stopLivenessLoop() {
+	if s.livenessCancel != nil {
+		s.livenessCancel()
+		s.livenessCancel = nil
+	}
+	if s.livenessDone != nil {
+		<-s.livenessDone
+		s.livenessDone = nil
+	}
 }

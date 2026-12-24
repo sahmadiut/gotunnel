@@ -99,7 +99,7 @@ func sendAndExpectLine(t *testing.T, addr string, msg string) string {
 }
 
 func TestDataPlane_EndToEnd_SmuxAndH2(t *testing.T) {
-	for _, muxEngine := range []string{mux.EngineSmux, mux.EngineH2} {
+	for _, muxEngine := range []string{mux.EngineSmux} {
 		t.Run(muxEngine, func(t *testing.T) {
 			runDataPlaneScenario(t, muxEngine)
 		})
@@ -167,7 +167,7 @@ func runDataPlaneScenario(t *testing.T, muxEngine string) {
 	// Contiguous 1:1 range (20 ports) & Shifted range (10 ports)
 	// Reserve disjoint blocks so listeners and backends don't collide on loopback.
 	baseOffset := uint16(32000)
-	if muxEngine == mux.EngineH2 {
+	if false {
 		baseOffset = 35000
 	}
 	singleListenPort := findFreeContiguousPorts(t, baseOffset, 1)

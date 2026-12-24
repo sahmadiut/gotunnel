@@ -4,12 +4,35 @@ set -euo pipefail
 REPO="${REPO:-sahmadiut/gotunnel}"
 INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
 VERSION="${VERSION:-}"
+LOCAL_FILE="${LOCAL_FILE:-}"
 DOWNLOAD_BASE_URL="${DOWNLOAD_BASE_URL:-https://github.com/${REPO}/releases/download}"
 
 err() {
 	printf 'error: %s\n' "$*" >&2
 	exit 1
 }
+
+# Parse optional CLI arguments (--file <path>).
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--file|-f)
+			[ "$#" -ge 2 ] || err "$1 requires a path to a release .tar.gz archive"
+			LOCAL_FILE="$2"
+			shift 2
+			;;
+		--file=*)
+			LOCAL_FILE="${1#*=}"
+			shift
+			;;
+		--help|-h)
+			printf 'Usage: install.sh [--file /path/to/gotunnel_<version>_linux_<arch>.tar.gz]\n'
+			exit 0
+			;;
+		*)
+			err "unknown argument '$1'"
+			;;
+	esac
+done
 
 # 1. Verify Linux OS.
 OS="$(uname -s)"
@@ -31,69 +54,93 @@ case "${RAW_ARCH}" in
 		;;
 esac
 
-# 3. Pick downloader (prefer curl, fallback to wget).
-fetch_to_stdout() {
-	local url="$1"
-	if command -v curl >/dev/null 2>&1; then
-		curl -fsSL "${url}"
-	elif command -v wget >/dev/null 2>&1; then
-		wget -qO- "${url}"
-	else
-		err "neither curl nor wget is installed"
-	fi
-}
-
-fetch_to_file() {
-	local url="$1"
-	local dest="$2"
-	if command -v curl >/dev/null 2>&1; then
-		curl -fsSL -o "${dest}" "${url}"
-	elif command -v wget >/dev/null 2>&1; then
-		wget -qO "${dest}" "${url}"
-	else
-		err "neither curl nor wget is installed"
-	fi
-}
-
 command -v tar >/dev/null 2>&1 || err "tar is required"
-command -v sha256sum >/dev/null 2>&1 || err "sha256sum is required"
-
-# 4. Resolve latest release tag if VERSION is not explicitly set.
-if [ -z "${VERSION}" ]; then
-	API_URL="https://api.github.com/repos/${REPO}/releases/latest"
-	VERSION="$(fetch_to_stdout "${API_URL}" | grep -m1 '"tag_name"' | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')"
-	if [ -z "${VERSION}" ]; then
-		err "failed to resolve latest release version from ${API_URL}"
-	fi
-fi
-
-ARCHIVE="gotunnel_${VERSION}_linux_${ARCH}.tar.gz"
-ARCHIVE_URL="${DOWNLOAD_BASE_URL}/${VERSION}/${ARCHIVE}"
-CHECKSUMS_URL="${DOWNLOAD_BASE_URL}/${VERSION}/checksums.txt"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
-printf 'Downloading GoTunnel %s (linux/%s)...\n' "${VERSION}" "${ARCH}"
-fetch_to_file "${ARCHIVE_URL}" "${TMP_DIR}/${ARCHIVE}"
-fetch_to_file "${CHECKSUMS_URL}" "${TMP_DIR}/checksums.txt"
+if [ -n "${LOCAL_FILE}" ]; then
+	# Offline installation from a local release tarball.
+	[ -f "${LOCAL_FILE}" ] || err "local archive not found: ${LOCAL_FILE}"
+	ARCHIVE="$(basename "${LOCAL_FILE}")"
+	LOCAL_DIR="$(cd "$(dirname "${LOCAL_FILE}")" && pwd)"
+	ARCHIVE_PATH="${TMP_DIR}/${ARCHIVE}"
+	cp "${LOCAL_FILE}" "${ARCHIVE_PATH}"
 
-# 5. Verify SHA256 checksum before extraction.
-EXPECTED_LINE="$(grep -E "[[:space:]](\./)?${ARCHIVE}$" "${TMP_DIR}/checksums.txt" || true)"
-if [ -z "${EXPECTED_LINE}" ]; then
-	err "checksum entry for ${ARCHIVE} not found in checksums.txt"
+	SIBLING_CHECKSUMS="${LOCAL_DIR}/checksums.txt"
+	if [ -f "${SIBLING_CHECKSUMS}" ]; then
+		command -v sha256sum >/dev/null 2>&1 || err "sha256sum is required to verify ${SIBLING_CHECKSUMS}"
+		EXPECTED_LINE="$(grep -E "[[:space:]](\./)?${ARCHIVE}$" "${SIBLING_CHECKSUMS}" || true)"
+		if [ -n "${EXPECTED_LINE}" ]; then
+			EXPECTED_HASH="$(printf '%s\n' "${EXPECTED_LINE}" | awk '{print $1}')"
+			printf '%s  %s\n' "${EXPECTED_HASH}" "${ARCHIVE}" | (cd "${TMP_DIR}" && sha256sum -c - >/dev/null) \
+				|| err "SHA256 checksum verification failed for ${ARCHIVE}"
+			printf 'Verified SHA256 checksum for %s using %s\n' "${ARCHIVE}" "${SIBLING_CHECKSUMS}"
+		fi
+	fi
+	printf 'Installing GoTunnel offline from %s...\n' "${LOCAL_FILE}"
+else
+	# Online installation from GitHub Releases.
+	command -v sha256sum >/dev/null 2>&1 || err "sha256sum is required"
+
+	fetch_to_stdout() {
+		local url="$1"
+		if command -v curl >/dev/null 2>&1; then
+			curl -fsSL "${url}"
+		elif command -v wget >/dev/null 2>&1; then
+			wget -qO- "${url}"
+		else
+			err "neither curl nor wget is installed"
+		fi
+	}
+
+	fetch_to_file() {
+		local url="$1"
+		local dest="$2"
+		if command -v curl >/dev/null 2>&1; then
+			curl -fsSL -o "${dest}" "${url}"
+		elif command -v wget >/dev/null 2>&1; then
+			wget -qO "${dest}" "${url}"
+		else
+			err "neither curl nor wget is installed"
+		fi
+	}
+
+	# Resolve latest release tag if VERSION is not explicitly set.
+	if [ -z "${VERSION}" ]; then
+		API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+		VERSION="$(fetch_to_stdout "${API_URL}" | grep -m1 '"tag_name"' | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')"
+		if [ -z "${VERSION}" ]; then
+			err "failed to resolve latest release version from ${API_URL}"
+		fi
+	fi
+
+	ARCHIVE="gotunnel_${VERSION}_linux_${ARCH}.tar.gz"
+	ARCHIVE_URL="${DOWNLOAD_BASE_URL}/${VERSION}/${ARCHIVE}"
+	CHECKSUMS_URL="${DOWNLOAD_BASE_URL}/${VERSION}/checksums.txt"
+	ARCHIVE_PATH="${TMP_DIR}/${ARCHIVE}"
+
+	printf 'Downloading GoTunnel %s (linux/%s)...\n' "${VERSION}" "${ARCH}"
+	fetch_to_file "${ARCHIVE_URL}" "${ARCHIVE_PATH}"
+	fetch_to_file "${CHECKSUMS_URL}" "${TMP_DIR}/checksums.txt"
+
+	# Verify SHA256 checksum before extraction.
+	EXPECTED_LINE="$(grep -E "[[:space:]](\./)?${ARCHIVE}$" "${TMP_DIR}/checksums.txt" || true)"
+	if [ -z "${EXPECTED_LINE}" ]; then
+		err "checksum entry for ${ARCHIVE} not found in checksums.txt"
+	fi
+	EXPECTED_HASH="$(printf '%s\n' "${EXPECTED_LINE}" | awk '{print $1}')"
+	printf '%s  %s\n' "${EXPECTED_HASH}" "${ARCHIVE}" | (cd "${TMP_DIR}" && sha256sum -c - >/dev/null) \
+		|| err "SHA256 checksum verification failed for ${ARCHIVE}"
 fi
-EXPECTED_HASH="$(printf '%s\n' "${EXPECTED_LINE}" | awk '{print $1}')"
-printf '%s  %s\n' "${EXPECTED_HASH}" "${ARCHIVE}" | (cd "${TMP_DIR}" && sha256sum -c - >/dev/null) \
-	|| err "SHA256 checksum verification failed for ${ARCHIVE}"
 
-# 6. Extract binary only.
-tar -C "${TMP_DIR}" -xzf "${TMP_DIR}/${ARCHIVE}" gotunnel 2>/dev/null \
-	|| tar -C "${TMP_DIR}" -xzf "${TMP_DIR}/${ARCHIVE}" ./gotunnel
+# Extract binary only.
+tar -C "${TMP_DIR}" -xzf "${ARCHIVE_PATH}" gotunnel 2>/dev/null \
+	|| tar -C "${TMP_DIR}" -xzf "${ARCHIVE_PATH}" ./gotunnel
 [ -f "${TMP_DIR}/gotunnel" ] || err "gotunnel binary not found in ${ARCHIVE}"
 chmod 0755 "${TMP_DIR}/gotunnel"
 
-# 7. Install binary to INSTALL_DIR (auto-use sudo if non-root and dir is not writable).
+# Install binary to INSTALL_DIR (auto-use sudo if non-root and dir is not writable).
 SUDO=""
 if [ "$(id -u)" -ne 0 ]; then
 	TARGET_CHECK="${INSTALL_DIR}"
@@ -112,6 +159,10 @@ fi
 ${SUDO} mkdir -p "${INSTALL_DIR}"
 ${SUDO} install -m 0755 "${TMP_DIR}/gotunnel" "${INSTALL_DIR}/gotunnel"
 
-# 8. Verify installed binary.
+# Verify installed binary.
 "${INSTALL_DIR}/gotunnel" version
-printf 'GoTunnel %s installed successfully to %s/gotunnel\n' "${VERSION}" "${INSTALL_DIR}"
+if [ -n "${VERSION}" ]; then
+	printf 'GoTunnel %s installed successfully to %s/gotunnel\n' "${VERSION}" "${INSTALL_DIR}"
+else
+	printf 'GoTunnel installed successfully to %s/gotunnel\n' "${INSTALL_DIR}"
+fi

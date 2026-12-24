@@ -107,6 +107,13 @@ type ForwardManager struct {
 	dropSummaryInterval time.Duration
 	logger              *slog.Logger
 
+	RejectedPortLimit atomic.Uint64
+	RejectedIPLimit   atomic.Uint64
+
+	limitMu   sync.Mutex
+	portConns map[uint16]int
+	ipConns   map[string]int
+
 	mu             sync.Mutex
 	listeners      []boundListener
 	ruleMetrics    map[uint16]*RuleMetrics
@@ -140,6 +147,8 @@ func NewForwardManager(cfg *config.EdgeConfig, rules []config.ResolvedForwardRul
 		graceQueue:          gq,
 		dropSummaryInterval: defaultDropSummaryInterval,
 		logger:              logger,
+		portConns:           make(map[uint16]int),
+		ipConns:             make(map[string]int),
 		ruleMetrics:         rm,
 		portMetrics:         pm,
 	}
@@ -339,11 +348,18 @@ func (fm *ForwardManager) acceptLoop(acceptCtx context.Context, streamCtx contex
 			continue
 		}
 
+		clientIP := remoteIPOnly(userConn.RemoteAddr())
+		if !fm.tryAcquireClientSlot(bl.port, clientIP) {
+			_ = userConn.Close()
+			continue
+		}
+
 		fm.activeWg.Add(1)
-		go func(c net.Conn) {
+		go func(c net.Conn, ip string) {
 			defer fm.activeWg.Done()
+			defer fm.releaseClientSlot(bl.port, ip)
 			fm.handleUserConn(streamCtx, bl.rule, bl.port, c)
-		}(userConn)
+		}(userConn, clientIP)
 	}
 }
 
@@ -418,5 +434,53 @@ func (fm *ForwardManager) handleUserConn(ctx context.Context, rule config.Resolv
 	if pm != nil {
 		pm.TxBytes.Add(tx)
 		pm.RxBytes.Add(rx)
+	}
+}
+
+func remoteIPOnly(addr net.Addr) string {
+	if addr == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return addr.String()
+	}
+	return host
+}
+
+func (fm *ForwardManager) tryAcquireClientSlot(port uint16, clientIP string) bool {
+	maxPerPort := fm.cfg.Limits.MaxConnsPerPort
+	maxPerIP := fm.cfg.Limits.MaxConnsPerIP
+
+	fm.limitMu.Lock()
+	defer fm.limitMu.Unlock()
+
+	if maxPerPort > 0 && fm.portConns[port] >= maxPerPort {
+		fm.RejectedPortLimit.Add(1)
+		return false
+	}
+	if maxPerIP > 0 && clientIP != "" && fm.ipConns[clientIP] >= maxPerIP {
+		fm.RejectedIPLimit.Add(1)
+		return false
+	}
+	fm.portConns[port]++
+	if clientIP != "" {
+		fm.ipConns[clientIP]++
+	}
+	return true
+}
+
+func (fm *ForwardManager) releaseClientSlot(port uint16, clientIP string) {
+	fm.limitMu.Lock()
+	defer fm.limitMu.Unlock()
+	if fm.portConns[port] > 0 {
+		fm.portConns[port]--
+	}
+	if clientIP != "" {
+		if fm.ipConns[clientIP] <= 1 {
+			delete(fm.ipConns, clientIP)
+		} else {
+			fm.ipConns[clientIP]--
+		}
 	}
 }

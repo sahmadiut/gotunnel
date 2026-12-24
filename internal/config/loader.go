@@ -55,7 +55,17 @@ func ParseEdgeConfig(data []byte) (*EdgeConfig, error) {
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse edge config YAML: %w", err)
 	}
+	var raw struct {
+		Limits struct {
+			MaxConnsPerIP *int `yaml:"max_conns_per_ip"`
+		} `yaml:"limits"`
+	}
+	_ = yaml.Unmarshal(data, &raw)
+	unlimitedPerIP := raw.Limits.MaxConnsPerIP != nil && *raw.Limits.MaxConnsPerIP == 0
 	cfg.ApplyDefaults()
+	if unlimitedPerIP {
+		cfg.Limits.MaxConnsPerIP = 0
+	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -77,7 +87,19 @@ func ParseExitConfig(data []byte) (*ExitConfig, error) {
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse exit config YAML: %w", err)
 	}
+	var raw struct {
+		Pool struct {
+			RotationMaxAge *string `yaml:"rotation_max_age"`
+		} `yaml:"pool"`
+	}
+	_ = yaml.Unmarshal(data, &raw)
+	disableRotation := raw.Pool.RotationMaxAge != nil && cfg.Pool.RotationMaxAge == 0
 	cfg.ApplyDefaults()
+	if disableRotation {
+		// Explicit rotation_max_age: "0s" disables rotation.
+		cfg.Pool.RotationMinAge = 0
+		cfg.Pool.RotationMaxAge = 0
+	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -96,7 +118,7 @@ func (c *EdgeConfig) ApplyDefaults() {
 		c.Listen.AdminSocket = "/run/gotunnel/edge.sock"
 	}
 	if c.Auth.MaxClockSkew == 0 {
-		c.Auth.MaxClockSkew = Duration(30 * time.Second)
+		c.Auth.MaxClockSkew = Duration(120 * time.Second)
 	}
 	if c.Auth.AuthTimeout == 0 {
 		c.Auth.AuthTimeout = Duration(5 * time.Second)
@@ -123,11 +145,23 @@ func (c *EdgeConfig) ApplyDefaults() {
 	if c.Performance.CopyBufferSize == 0 {
 		c.Performance.CopyBufferSize = 32 * 1024
 	}
+	if c.Limits.MaxUnauthConns == 0 {
+		c.Limits.MaxUnauthConns = 64
+	}
+	if c.Limits.MaxConnsPerPort == 0 {
+		c.Limits.MaxConnsPerPort = 2048
+	}
+	if c.Limits.MaxConnsPerIP == 0 {
+		c.Limits.MaxConnsPerIP = 128
+	}
 	if c.Performance.SmuxMaxRecvBuffer == 0 {
-		c.Performance.SmuxMaxRecvBuffer = 4 * 1024 * 1024
+		c.Performance.SmuxMaxRecvBuffer = 8 * 1024 * 1024
 	}
 	if c.Performance.SmuxMaxStreamBuffer == 0 {
 		c.Performance.SmuxMaxStreamBuffer = 1 * 1024 * 1024
+	}
+	if c.Performance.SmuxMaxFrameSize == 0 {
+		c.Performance.SmuxMaxFrameSize = 32768
 	}
 	if c.Performance.MaxTotalListeners == 0 {
 		c.Performance.MaxTotalListeners = DefaultMaxTotalListeners
@@ -167,15 +201,24 @@ func (c *ExitConfig) ApplyDefaults() {
 	if c.Pool.ReconnectMultiplier == 0 {
 		c.Pool.ReconnectMultiplier = 2.0
 	}
+	if c.Pool.RotationMinAge == 0 && c.Pool.RotationMaxAge == 0 {
+		c.Pool.RotationMinAge = Duration(20 * time.Minute)
+		c.Pool.RotationMaxAge = Duration(60 * time.Minute)
+	} else if c.Pool.RotationMaxAge > 0 && c.Pool.RotationMinAge == 0 {
+		c.Pool.RotationMinAge = c.Pool.RotationMaxAge / 2
+	}
 	applyResilienceDefaults(&c.Resilience, false)
 	if c.Performance.CopyBufferSize == 0 {
 		c.Performance.CopyBufferSize = 32 * 1024
 	}
 	if c.Performance.SmuxMaxRecvBuffer == 0 {
-		c.Performance.SmuxMaxRecvBuffer = 4 * 1024 * 1024
+		c.Performance.SmuxMaxRecvBuffer = 8 * 1024 * 1024
 	}
 	if c.Performance.SmuxMaxStreamBuffer == 0 {
 		c.Performance.SmuxMaxStreamBuffer = 1 * 1024 * 1024
+	}
+	if c.Performance.SmuxMaxFrameSize == 0 {
+		c.Performance.SmuxMaxFrameSize = 32768
 	}
 	applyLoggingDefaults(&c.Logging)
 }
@@ -193,17 +236,46 @@ func applyResilienceDefaults(r *ResilienceConfig, isEdge bool) {
 	if r.TCPKeepaliveCount == 0 {
 		r.TCPKeepaliveCount = 3
 	}
+	if r.SuspectAfter == 0 {
+		r.SuspectAfter = Duration(8 * time.Second)
+	}
+	if r.DeadAfter == 0 {
+		r.DeadAfter = Duration(25 * time.Second)
+	}
 	if r.SmuxKeepaliveInterval == 0 {
 		r.SmuxKeepaliveInterval = Duration(10 * time.Second)
 	}
 	if r.SmuxKeepaliveTimeout == 0 {
 		r.SmuxKeepaliveTimeout = Duration(30 * time.Second)
 	}
+	// Single authoritative liveness policy: ensure smux never closes a session before dead_after.
+	if r.SmuxKeepaliveTimeout < r.DeadAfter {
+		r.SmuxKeepaliveTimeout = r.DeadAfter + Duration(5*time.Second)
+	}
+	if r.HeartbeatMinInterval == 0 && r.HeartbeatMaxInterval == 0 {
+		if r.HeartbeatInterval > 0 {
+			r.HeartbeatMinInterval = r.HeartbeatInterval
+			r.HeartbeatMaxInterval = r.HeartbeatInterval
+		} else {
+			r.HeartbeatMinInterval = Duration(2 * time.Second)
+			r.HeartbeatMaxInterval = Duration(5 * time.Second)
+		}
+	} else {
+		if r.HeartbeatMinInterval == 0 {
+			r.HeartbeatMinInterval = Duration(2 * time.Second)
+		}
+		if r.HeartbeatMaxInterval == 0 {
+			r.HeartbeatMaxInterval = Duration(5 * time.Second)
+		}
+	}
+	if r.HeartbeatMaxInterval < r.HeartbeatMinInterval {
+		r.HeartbeatMaxInterval = r.HeartbeatMinInterval
+	}
 	if r.HeartbeatInterval == 0 {
-		r.HeartbeatInterval = Duration(5 * time.Second)
+		r.HeartbeatInterval = r.HeartbeatMaxInterval
 	}
 	if r.HeartbeatTimeout == 0 {
-		r.HeartbeatTimeout = Duration(15 * time.Second)
+		r.HeartbeatTimeout = r.DeadAfter
 	}
 	if isEdge {
 		if r.GracePeriod == 0 {
@@ -326,10 +398,10 @@ func (c *ExitConfig) Validate() error {
 
 func validateMux(mux string) error {
 	switch strings.ToLower(strings.TrimSpace(mux)) {
-	case MuxSmux, MuxH2:
+	case MuxSmux:
 		return nil
 	default:
-		return fmt.Errorf("invalid mux %q (must be %q or %q)", mux, MuxSmux, MuxH2)
+		return fmt.Errorf("invalid mux %q (must be %q)", mux, MuxSmux)
 	}
 }
 

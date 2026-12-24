@@ -48,3 +48,17 @@ func TestProxyProtocolV2_IPv4AndIPv6RoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestReadProxyProtocol_RejectsOversizedV2Payload(t *testing.T) {
+	var hdr [16]byte
+	copy(hdr[:12], proxyV2Sig)
+	hdr[12] = 0x21 // v2 PROXY
+	hdr[13] = 0x11 // TCP over IPv4
+	hdr[14] = 0xFF // length = 65535 > MaxProxyProtocolV2Payload
+	hdr[15] = 0xFF
+
+	_, err := ReadProxyProtocol(bufio.NewReader(bytes.NewReader(hdr[:])))
+	if err == nil {
+		t.Fatal("expected error for oversized PROXY protocol v2 payload length, got nil")
+	}
+}

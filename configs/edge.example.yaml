@@ -25,7 +25,7 @@ tls:
 auth:
   # 256-bit shared secret (embedded in the GTK1. Join Token)
   secret: "<replace-with-64-char-hex-secret>"
-  max_clock_skew: "60s"
+  max_clock_skew: "120s"
   auth_timeout: "5s"
   nonce_cache_size: 65536
 
@@ -38,7 +38,7 @@ decoy:
   dial_timeout: "5s"
 
 forwards:
-  # Single-port rule with PROXY protocol v2 enabled
+  # Single-port rule
   - name: "ssh"
     listen: "0.0.0.0:2222"
     target: "127.0.0.1:22"
@@ -53,7 +53,7 @@ forwards:
     exclude_ports: [20013]
     proxy_protocol: false
 
-  # Shifted 50-port range (port 30000 -> 10000 ... 30049 -> 10049)
+  # Shifted 50-port range (port 30000 -> 10000 ... 30049 -> 10049) with PROXY protocol v2
   - name: "shifted-services"
     listen_ip: "0.0.0.0"
     listen_range: "30000-30049"
@@ -62,27 +62,40 @@ forwards:
     proxy_protocol: true
 
 pool:
-  mux: "smux" # "smux" (default) or "h2"
+  mux: "smux" # smux v2
   min_connections: 2
   max_connections: 16
 
 resilience:
-  tcp_user_timeout: "15s"
+  tcp_user_timeout: "30s"
   tcp_keepalive_idle: "15s"
   tcp_keepalive_interval: "5s"
   tcp_keepalive_count: 3
   smux_keepalive_interval: "10s"
   smux_keepalive_timeout: "30s"
-  heartbeat_interval: "2s"
-  heartbeat_timeout: "6s"
+  # Two-stage per-session liveness (prevents false disconnects on lossy links)
+  suspect_after: "8s"
+  dead_after: "25s"
+  # Randomized control heartbeat interval (with random padding bytes)
+  heartbeat_min_interval: "2s"
+  heartbeat_max_interval: "5s"
   # Event-driven GraceQueue parks incoming connections during brief full-pool outages
-  grace_period: "4s"
+  grace_period: "10s"
   grace_queue_size: 256
+
+limits:
+  # Max concurrent unauthenticated / decoy-probing tunnel handshakes
+  max_unauth_conns: 64
+  # Max concurrent inbound client connections per forwarded listen port
+  max_conns_per_port: 2048
+  # Max concurrent inbound client connections per source IP (0 = unlimited)
+  max_conns_per_ip: 128
 
 performance:
   copy_buffer_size: 32768
-  smux_max_recv_buffer: 4194304
+  smux_max_recv_buffer: 8388608
   smux_max_stream_buffer: 1048576
+  smux_max_frame_size: 32768
   max_total_listeners: 2048
 
 logging:

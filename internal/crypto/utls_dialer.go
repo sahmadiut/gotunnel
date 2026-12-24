@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -174,17 +175,8 @@ func buildUTLSSpec(fp string, wantECH bool) (utls.ClientHelloSpec, error) {
 	case "safari":
 		helloID = utls.HelloSafari_Auto
 	case "randomized":
-		candidates := []utls.ClientHelloID{
-			utls.HelloChrome_Auto,
-			utls.HelloFirefox_Auto,
-			utls.HelloSafari_Auto,
-		}
-		idx := 0
-		if n, err := rand.Int(rand.Reader, big.NewInt(int64(len(candidates)))); err == nil {
-			idx = int(n.Int64())
-		}
-		helloID = candidates[idx]
-		randomize = true
+		helloID = processRandomizedHelloID()
+		randomize = false
 	default:
 		return utls.ClientHelloSpec{}, fmt.Errorf("unsupported uTLS fingerprint %q (must be chrome, firefox, safari, or randomized)", fp)
 	}
@@ -227,4 +219,27 @@ func buildUTLSSpec(fp string, wantECH bool) (utls.ClientHelloSpec, error) {
 	}
 
 	return spec, nil
+}
+
+var (
+	processRandOnce    sync.Once
+	processRandHelloID utls.ClientHelloID
+)
+
+// processRandomizedHelloID selects one browser profile once per process startup and reuses it
+// across all dials so the node presents a consistent TLS fingerprint rather than switching every connection.
+func processRandomizedHelloID() utls.ClientHelloID {
+	processRandOnce.Do(func() {
+		candidates := []utls.ClientHelloID{
+			utls.HelloChrome_Auto,
+			utls.HelloFirefox_Auto,
+			utls.HelloSafari_Auto,
+		}
+		idx := 0
+		if n, err := rand.Int(rand.Reader, big.NewInt(int64(len(candidates)))); err == nil {
+			idx = int(n.Int64())
+		}
+		processRandHelloID = candidates[idx]
+	})
+	return processRandHelloID
 }
