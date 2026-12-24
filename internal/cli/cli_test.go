@@ -241,12 +241,12 @@ func TestCLI_InitEdge_MinimalFlagsAndDefaults(t *testing.T) {
 	}
 	t.Cleanup(func() { detectPublicIP = origDetector })
 
-	// Confirm default --out paths for init edge and init exit without writing to /etc.
-	if got := newInitEdgeCmd().Flags().Lookup("out").DefValue; got != config.DefaultEdgeConfigPath {
-		t.Errorf("init edge default --out = %q, want %q", got, config.DefaultEdgeConfigPath)
+	// Confirm default --out is dynamic (empty flag default -> /etc/gotunnel/<instance>.yaml).
+	if got := newInitEdgeCmd().Flags().Lookup("out").DefValue; got != "" {
+		t.Errorf("init edge default --out = %q, want empty (dynamic instance path)", got)
 	}
-	if got := newInitExitCmd().Flags().Lookup("out").DefValue; got != config.DefaultExitConfigPath {
-		t.Errorf("init exit default --out = %q, want %q", got, config.DefaultExitConfigPath)
+	if got := newInitExitCmd().Flags().Lookup("out").DefValue; got != "" {
+		t.Errorf("init exit default --out = %q, want empty (dynamic instance path)", got)
 	}
 
 	// Nested directory that does not exist yet verifies automatic os.MkdirAll.

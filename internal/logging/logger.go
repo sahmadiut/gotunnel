@@ -54,6 +54,7 @@ func ParseLevel(level string) (slog.Level, error) {
 }
 
 // New constructs a configured *slog.Logger and an optional io.Closer (non-nil when logging to a rotating file).
+// When File is configured, logs are written to both stderr (for systemd/journald) and the rotating log file.
 func New(cfg Config) (*slog.Logger, io.Closer, error) {
 	var writer io.Writer = os.Stderr
 	var closer io.Closer
@@ -78,7 +79,7 @@ func New(cfg Config) (*slog.Logger, io.Closer, error) {
 			MaxAge:     maxAge,
 			Compress:   cfg.Compress,
 		}
-		writer = rotator
+		writer = io.MultiWriter(os.Stderr, rotator)
 		closer = rotator
 	}
 

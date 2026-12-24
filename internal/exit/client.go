@@ -14,6 +14,7 @@ import (
 	"github.com/sahmadiut/gotunnel/internal/logging"
 	"github.com/sahmadiut/gotunnel/internal/mux"
 	"github.com/sahmadiut/gotunnel/internal/protocol"
+	"github.com/sahmadiut/gotunnel/internal/service"
 )
 
 // Client orchestrates Exit's supervised outbound TLS+ECH pool, ControlClient, Forwarder, and AdminServer.
@@ -207,6 +208,7 @@ func (c *Client) Start(_ context.Context) error {
 		c.control.Run(stopCtx)
 	}()
 
+	_ = service.NotifyReady()
 	return nil
 }
 

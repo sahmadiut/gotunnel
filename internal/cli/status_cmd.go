@@ -3,7 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
-	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/sahmadiut/gotunnel/internal/admin"
@@ -19,9 +19,10 @@ func newStatusCmd(opts *GlobalOptions) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "status",
+		Use:   "status [name]",
 		Short: "Query runtime health, pool slots, and forwarding stats over the admin Unix socket",
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
 			sock := strings.TrimSpace(socketPath)
 			if sock == "" && strings.TrimSpace(opts.ConfigPath) != "" {
 				if rawCfg, err := config.LoadFile(opts.ConfigPath); err == nil {
@@ -33,17 +34,31 @@ func newStatusCmd(opts *GlobalOptions) *cobra.Command {
 					}
 				}
 			}
-			if sock == "" {
-				// Auto-detect standard Edge or Exit socket path.
-				for _, candidate := range []string{"/run/gotunnel/edge.sock", "/run/gotunnel/exit.sock"} {
-					if _, err := os.Stat(candidate); err == nil {
-						sock = candidate
-						break
-					}
+
+			mgr := configuredServiceManager(cmd)
+			if sock == "" && len(args) == 1 {
+				resolved, err := mgr.ResolveAdminSocket(args[0])
+				if err != nil {
+					return err
 				}
+				sock = resolved
 			}
+
 			if sock == "" {
-				sock = "/run/gotunnel/edge.sock"
+				live := admin.DiscoverLiveSockets(mgr.RunDir)
+				switch len(live) {
+				case 0:
+					return fmt.Errorf("no active GoTunnel instances found in %s (pass -s <socket>, -c <config>, or a service name)", mgr.RunDir)
+				case 1:
+					sock = live[0]
+				default:
+					names := make([]string, 0, len(live))
+					for _, p := range live {
+						base := strings.TrimSuffix(filepath.Base(p), ".sock")
+						names = append(names, base)
+					}
+					return fmt.Errorf("multiple active GoTunnel instances found (%s); run 'gotunnel status <name>'", strings.Join(names, ", "))
+				}
 			}
 
 			ctx := cmd.Context()

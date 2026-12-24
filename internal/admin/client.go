@@ -7,8 +7,38 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"path/filepath"
+	"sort"
 	"time"
 )
+
+// IsSocketLive reports whether a Unix domain socket at socketPath is actively accepting connections.
+// Stale or unresponsive socket files return false.
+func IsSocketLive(socketPath string) bool {
+	conn, err := net.DialTimeout("unix", socketPath, 250*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+// DiscoverLiveSockets scans runDir for *.sock files and returns sorted paths of sockets
+// that are currently live and accepting connections, ignoring stale/unresponsive sockets.
+func DiscoverLiveSockets(runDir string) []string {
+	matches, err := filepath.Glob(filepath.Join(runDir, "*.sock"))
+	if err != nil || len(matches) == 0 {
+		return nil
+	}
+	sort.Strings(matches)
+	live := make([]string, 0, len(matches))
+	for _, p := range matches {
+		if IsSocketLive(p) {
+			live = append(live, p)
+		}
+	}
+	return live
+}
 
 // Client queries a local GoTunnel AdminServer over its Unix domain socket.
 type Client struct {

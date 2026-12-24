@@ -15,17 +15,45 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// ExitCodeConfigError is EX_CONFIG (78), paired with systemd RestartPreventExitStatus=78
+// so invalid configuration does not cause tight restart loops.
+const ExitCodeConfigError = 78
+
+// ExitCodeError wraps an error with an explicit process exit status code.
+type ExitCodeError struct {
+	Code int
+	Err  error
+}
+
+func (e *ExitCodeError) Error() string {
+	if e.Err == nil {
+		return fmt.Sprintf("exit status %d", e.Code)
+	}
+	return e.Err.Error()
+}
+
+func (e *ExitCodeError) Unwrap() error {
+	return e.Err
+}
+
+func configErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &ExitCodeError{Code: ExitCodeConfigError, Err: err}
+}
+
 func newRunCmd(opts *GlobalOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "run",
 		Short: "Run GoTunnel in auto-detected mode (edge or exit) from --config",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if strings.TrimSpace(opts.ConfigPath) == "" {
-				return errors.New("--config (-c) is required")
+				return configErr(errors.New("--config (-c) is required"))
 			}
 			rawCfg, err := config.LoadFile(opts.ConfigPath)
 			if err != nil {
-				return err
+				return configErr(err)
 			}
 			switch cfg := rawCfg.(type) {
 			case *config.EdgeConfig:
@@ -33,7 +61,7 @@ func newRunCmd(opts *GlobalOptions) *cobra.Command {
 			case *config.ExitConfig:
 				return runExitWithConfig(cmd.Context(), cfg, opts.LogLevel)
 			default:
-				return fmt.Errorf("unexpected config type %T", rawCfg)
+				return configErr(fmt.Errorf("unexpected config type %T", rawCfg))
 			}
 		},
 	}
@@ -45,11 +73,11 @@ func newEdgeCmd(opts *GlobalOptions) *cobra.Command {
 		Short: "Run GoTunnel in Edge server mode",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if strings.TrimSpace(opts.ConfigPath) == "" {
-				return errors.New("--config (-c) is required")
+				return configErr(errors.New("--config (-c) is required"))
 			}
 			cfg, err := config.LoadEdgeConfig(opts.ConfigPath)
 			if err != nil {
-				return err
+				return configErr(err)
 			}
 			return runEdgeWithConfig(cmd.Context(), cfg, opts.LogLevel)
 		},
@@ -62,11 +90,11 @@ func newExitCmd(opts *GlobalOptions) *cobra.Command {
 		Short: "Run GoTunnel in Exit client mode",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if strings.TrimSpace(opts.ConfigPath) == "" {
-				return errors.New("--config (-c) is required")
+				return configErr(errors.New("--config (-c) is required"))
 			}
 			cfg, err := config.LoadExitConfig(opts.ConfigPath)
 			if err != nil {
-				return err
+				return configErr(err)
 			}
 			return runExitWithConfig(cmd.Context(), cfg, opts.LogLevel)
 		},
@@ -91,7 +119,7 @@ func runEdgeWithConfig(parentCtx context.Context, cfg *config.EdgeConfig, logLev
 	}
 	logger, closer, err := logging.New(logCfg)
 	if err != nil {
-		return err
+		return configErr(err)
 	}
 	if closer != nil {
 		defer func() { _ = closer.Close() }()
@@ -99,7 +127,7 @@ func runEdgeWithConfig(parentCtx context.Context, cfg *config.EdgeConfig, logLev
 
 	srv, err := edge.NewServer(cfg, nil, logger)
 	if err != nil {
-		return err
+		return configErr(err)
 	}
 	srv.SetBuildInfo(Version, Commit)
 
@@ -127,7 +155,7 @@ func runExitWithConfig(parentCtx context.Context, cfg *config.ExitConfig, logLev
 	}
 	logger, closer, err := logging.New(logCfg)
 	if err != nil {
-		return err
+		return configErr(err)
 	}
 	if closer != nil {
 		defer func() { _ = closer.Close() }()
@@ -135,7 +163,7 @@ func runExitWithConfig(parentCtx context.Context, cfg *config.ExitConfig, logLev
 
 	cli, err := exit.NewClient(cfg, logger)
 	if err != nil {
-		return err
+		return configErr(err)
 	}
 	cli.SetBuildInfo(Version, Commit)
 

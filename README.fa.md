@@ -262,20 +262,28 @@ INFO synced forward rules from Edge rule_count=2 total_ports=101
 
 در صورت قطع موقت اتصال یا در دسترس نبودن Edge، هر دو سمت تغییر وضعیت را با سطح `WARN` (مانند `tunnel degraded` و `tunnel DOWN`) و به‌صورت خلاصه‌های ۱۵ثانیه‌ای با محدودیت نرخ ثبت می‌کنند تا ترمینال با خطاهای تکراری پر نشود.
 
-## اجرا با Systemd
+## مدیریت سرویس‌ها (`gotunnel svc`)
+
+می‌توانید یک یا چند نمونه Edge و Exit را به‌طور مستقیم از طریق CLI (`gotunnel service` یا نام کوتاه `gotunnel svc`) روی `systemd` نصب و مدیریت کنید. برای هر نمونه مسیرهای مجزا و بدون تداخل (`/etc/gotunnel/<name>.yaml`، `/run/gotunnel/<name>.sock`، `/var/log/gotunnel/<name>.log` و `/etc/gotunnel/<name>-inner.{crt,key}`) ساخته می‌شود و سرویس‌ها از `Type=notify`، بررسی تداخل پورت و کد خروج `78` برای جلوگیری از حلقه ریستارت روی پیکربندی نامعتبر پشتیبانی می‌کنند.
 
 ```bash
-sudo mkdir -p /etc/gotunnel /var/log/gotunnel
+# ساخت پیکربندی و نصب و اجرای یک‌مرحله‌ای (نام‌گذاری خودکار edge-2087 و edge-2088)
+sudo gotunnel init edge --tunnel-port 2087 --forward 'p8443=0.0.0.0:8443->127.0.0.1:8443' --install
+sudo gotunnel init edge --tunnel-port 2088 --forward 'p9443=0.0.0.0:9443->127.0.0.1:9443' --install
 
-# روی سرور Edge
-sudo cp deploy/gotunnel-edge.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now gotunnel-edge
+# یا راه‌اندازی نمونه Exit (نام خودکار exit-<edge-host>-<port> یا نام دلخواه با --name)
+sudo gotunnel init exit --token 'GTK1.<payload>' --name exit-eu --install
 
-# روی سرور Exit
-sudo cp deploy/gotunnel-exit.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now gotunnel-exit
+# نصب یک فایل پیکربندی موجود به‌عنوان سرویس systemd
+sudo gotunnel svc install -c /etc/gotunnel/edge-2087.yaml
+
+# دستورهای روزمره (نام‌های کوتاه: ls، st، l، rs، rm)
+gotunnel svc ls                         # فهرست همه سرویس‌های نصب‌شده (فعال و متوقف)
+gotunnel svc st edge-2087               # وضعیت systemd + خلاصه زنده سوکت ادمین
+gotunnel status edge-2087               # مشاهده وضعیت هوشمند (انتخاب خودکار در صورت تک‌سوکت فعال)
+gotunnel svc logs edge-2087 -f          # مشاهده زنده لاگ‌های journalctl (پیش‌فرض ۱۰۰ خط آخر)
+sudo gotunnel svc rs edge-2087          # ریستارت یک سرویس (یا `svc rs all` و `svc stop all`)
+sudo gotunnel svc rm edge-2087 --purge  # توقف، غیرفعال‌سازی و حذف سرویس و فایل‌های غیرمشترک
 ```
 
 ## ساخت از کد منبع و انتشار نسخه در GitHub

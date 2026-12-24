@@ -42,7 +42,7 @@ func (s *Server) SocketPath() string {
 	return s.socketPath
 }
 
-// Start creates parent directories, removes any stale socket file, binds the Unix domain socket
+// Start creates parent directories, removes any stale/unresponsive socket file, binds the Unix domain socket
 // with 0600 permissions, and begins serving GET /status in the background.
 func (s *Server) Start() error {
 	if s.socketPath == "" {
@@ -51,8 +51,13 @@ func (s *Server) Start() error {
 	if err := os.MkdirAll(filepath.Dir(s.socketPath), 0o755); err != nil {
 		return fmt.Errorf("create admin socket dir: %w", err)
 	}
-	if err := os.Remove(s.socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove stale admin socket: %w", err)
+	if _, err := os.Stat(s.socketPath); err == nil {
+		if IsSocketLive(s.socketPath) {
+			return fmt.Errorf("admin unix socket %s is already in use by another running instance", s.socketPath)
+		}
+		if err := os.Remove(s.socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove stale admin socket: %w", err)
+		}
 	}
 
 	ln, err := net.Listen("unix", s.socketPath)

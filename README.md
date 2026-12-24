@@ -262,20 +262,28 @@ INFO synced forward rules from Edge rule_count=2 total_ports=101
 
 If Exit disconnects or Edge is temporarily unreachable, both sides emit clear `WARN` state transitions (`tunnel degraded` / `tunnel DOWN`) and rate-limited 15-second summaries instead of flooding your terminal with per-connection errors.
 
-## Systemd Deployment
+## Service Management (`gotunnel svc`)
+
+Manage single or multiple Edge and Exit `systemd` instances directly from the CLI (`gotunnel service` / short alias `gotunnel svc`). Each instance gets collision-free paths (`/etc/gotunnel/<name>.yaml`, `/run/gotunnel/<name>.sock`, `/var/log/gotunnel/<name>.log`, and `/etc/gotunnel/<name>-inner.{crt,key}`), `Type=notify` readiness signaling, port-conflict checks, and exit code `78` crash-loop protection.
 
 ```bash
-sudo mkdir -p /etc/gotunnel /var/log/gotunnel
+# One-shot init + install + start (auto-named edge-2087 and edge-2088)
+sudo gotunnel init edge --tunnel-port 2087 --forward 'p8443=0.0.0.0:8443->127.0.0.1:8443' --install
+sudo gotunnel init edge --tunnel-port 2088 --forward 'p9443=0.0.0.0:9443->127.0.0.1:9443' --install
 
-# On Edge
-sudo cp deploy/gotunnel-edge.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now gotunnel-edge
+# Or initialize an Exit instance (auto-named exit-<edge-host>-<port>, or custom --name)
+sudo gotunnel init exit --token 'GTK1.<payload>' --name exit-eu --install
 
-# On Exit
-sudo cp deploy/gotunnel-exit.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now gotunnel-exit
+# Install an existing config file as a systemd service
+sudo gotunnel svc install -c /etc/gotunnel/edge-2087.yaml
+
+# Day-to-day management (short aliases: ls, st, l, rs, rm)
+gotunnel svc ls                   # list all installed units (running & stopped)
+gotunnel svc st edge-2087         # systemd state + live admin socket summary
+gotunnel status edge-2087         # smart status lookup (auto-selects if 1 live socket)
+gotunnel svc logs edge-2087 -f    # stream journalctl logs (-n 100 default)
+sudo gotunnel svc rs edge-2087    # restart one instance (or `svc rs all` / `svc stop all`)
+sudo gotunnel svc rm edge-2087 --purge  # stop, disable, remove unit + unshared files
 ```
 
 ## Building from Source & Cutting a GitHub Release

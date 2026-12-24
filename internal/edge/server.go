@@ -14,6 +14,7 @@ import (
 	"github.com/sahmadiut/gotunnel/internal/config"
 	"github.com/sahmadiut/gotunnel/internal/logging"
 	"github.com/sahmadiut/gotunnel/internal/protocol"
+	"github.com/sahmadiut/gotunnel/internal/service"
 )
 
 // Server orchestrates the Edge TunnelListener, SessionPool, ControlServer, ForwardManager, and AdminServer.
@@ -191,6 +192,7 @@ func (s *Server) StartListeners(ctx context.Context) (net.Addr, error) {
 	}
 	s.startLivenessLoop()
 	s.logStartupSummary(tunnelAddr.String())
+	_ = service.NotifyReady()
 	return tunnelAddr, nil
 }
 
