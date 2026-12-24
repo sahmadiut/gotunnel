@@ -150,7 +150,7 @@ func TestE2E_SinglePortAnd100PortRange(t *testing.T) {
 	// Backends: single port, sampled ports of 100-port 1:1 range (on 127.0.0.2 to avoid loopback collision),
 	// and sampled ports of shifted 10-port range.
 	singleBackend := startEchoBackend(t, "127.0.0.1:0")
-	singleListenPort := findFreeContiguousPorts(t, "127.0.0.1", 41000, 1)
+	singleListenPort := findFreeContiguousPorts(t, "127.0.0.1", 21000, 1)
 	range100Base := findFreeContiguousPorts(t, "127.0.0.1", singleListenPort+20, 100)
 	shiftedListenBase := findFreeContiguousPorts(t, "127.0.0.1", range100Base+120, 10)
 	shiftedTargetBase := findFreeContiguousPorts(t, "127.0.0.1", shiftedListenBase+30, 10)
@@ -351,7 +351,7 @@ func TestE2E_ActiveProberAndDecoyIndistinguishability(t *testing.T) {
 	t.Cleanup(stage2HTTP.Close)
 
 	edgeSock := filepath.Join(t.TempDir(), "edge.sock")
-	dummyPort := findFreeContiguousPorts(t, "127.0.0.1", 41500, 1)
+	dummyPort := findFreeContiguousPorts(t, "127.0.0.1", 21500, 1)
 
 	edgeCfg := &config.EdgeConfig{
 		Mode: config.ModeEdge,
@@ -526,7 +526,7 @@ func TestE2E_ZeroRestartRecoveryAndGraceQueueSurvival(t *testing.T) {
 	const secret = "e2e-recovery-secret-0123456789abcdef0123456"
 
 	backendAddr := startEchoBackend(t, "127.0.0.1:0")
-	listenPort := findFreeContiguousPorts(t, "127.0.0.1", 41600, 1)
+	listenPort := findFreeContiguousPorts(t, "127.0.0.1", 21600, 1)
 	edgeSock := filepath.Join(t.TempDir(), "edge.sock")
 
 	edgeCfg := &config.EdgeConfig{
@@ -770,7 +770,7 @@ func TestE2E_InitEdgeAndInitExit_ConnectWithoutManualEdit(t *testing.T) {
 	exitYAML := filepath.Join(dir, "exit.yaml")
 
 	backendAddr := startEchoBackend(t, "127.0.0.1:0")
-	tunnelPort := findFreeContiguousPorts(t, "127.0.0.1", 44100, 1)
+	tunnelPort := findFreeContiguousPorts(t, "127.0.0.1", 24100, 1)
 	forwardPort := findFreeContiguousPorts(t, "127.0.0.1", tunnelPort+20, 1)
 
 	// Simulate 'gotunnel init edge'

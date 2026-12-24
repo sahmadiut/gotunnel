@@ -166,9 +166,9 @@ func runDataPlaneScenario(t *testing.T, muxEngine string) {
 
 	// Contiguous 1:1 range (20 ports) & Shifted range (10 ports)
 	// Reserve disjoint blocks so listeners and backends don't collide on loopback.
-	baseOffset := uint16(32000)
+	baseOffset := uint16(20000)
 	if false {
-		baseOffset = 35000
+		baseOffset = 20500
 	}
 	singleListenPort := findFreeContiguousPorts(t, baseOffset, 1)
 	proxyListenPort := findFreeContiguousPorts(t, singleListenPort+5, 1)

@@ -138,14 +138,14 @@ func TestE2E_Monitor_PingAllSessionsAndTargets(t *testing.T) {
 	okBackendAddr := startEchoBackend(t, "127.0.0.1:0")
 
 	// 2. Closed port (guaranteed connection refused)
-	closedPort := findFreeContiguousPorts(t, "127.0.0.1", 35000, 1)
+	closedPort := findFreeContiguousPorts(t, "127.0.0.1", 25000, 1)
 	closedAddr := fmt.Sprintf("127.0.0.1:%d", closedPort)
 
 	// 3. Range rule (first port listening)
-	rangeTargetBase := findFreeContiguousPorts(t, "127.0.0.1", 35200, 3)
+	rangeTargetBase := findFreeContiguousPorts(t, "127.0.0.1", 25200, 3)
 	startEchoBackend(t, fmt.Sprintf("127.0.0.1:%d", rangeTargetBase))
 
-	listenBase := findFreeContiguousPorts(t, "127.0.0.1", 35400, 5)
+	listenBase := findFreeContiguousPorts(t, "127.0.0.1", 25400, 5)
 	forwards := []config.ForwardRuleConfig{
 		{
 			Name:   "echo-ok",
@@ -235,7 +235,7 @@ func TestE2E_Monitor_PingAllSessionsAndTargets(t *testing.T) {
 
 func TestE2E_Monitor_LiveRatesDuringLongLivedConnection(t *testing.T) {
 	okBackendAddr := startEchoBackend(t, "127.0.0.1:0")
-	listenPort := findFreeContiguousPorts(t, "127.0.0.1", 36000, 1)
+	listenPort := findFreeContiguousPorts(t, "127.0.0.1", 26000, 1)
 	listenAddr := fmt.Sprintf("127.0.0.1:%d", listenPort)
 
 	edgeSrv, exitCli, _ := startMonitorCluster(t, []config.ForwardRuleConfig{
@@ -287,7 +287,7 @@ func TestE2E_Monitor_HangingTargetCheckDoesNotBlockHeartbeats(t *testing.T) {
 	// Point a rule at TEST-NET-2 (198.51.100.1) or an unreachable slow target;
 	// on loopback/sandbox, even if it returns quickly or times out, we verify
 	// that launching CheckTargets with a 2s timeout does not stall heartbeats (100ms interval).
-	listenPort := findFreeContiguousPorts(t, "127.0.0.1", 36200, 1)
+	listenPort := findFreeContiguousPorts(t, "127.0.0.1", 26200, 1)
 	edgeSrv, exitCli, _ := startMonitorCluster(t, []config.ForwardRuleConfig{
 		{
 			Name:   "slow-target",

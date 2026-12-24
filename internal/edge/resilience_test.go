@@ -83,7 +83,7 @@ func TestGracefulDrain_And_GraceQueue_And_AdminSocket_EndToEnd(t *testing.T) {
 		}
 	}()
 
-	listenPort := findFreeContiguousPorts(t, 38000, 1)
+	listenPort := findFreeContiguousPorts(t, 20900, 1)
 	edgeSock := filepath.Join(t.TempDir(), "edge.sock")
 	exitSock := filepath.Join(t.TempDir(), "exit.sock")
 	const secret = "phase4-resilience-secret-0123456789abcdef"
