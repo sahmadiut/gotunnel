@@ -2,9 +2,37 @@ package mux
 
 import (
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 )
+
+const coarseClockInterval = 250 * time.Millisecond
+
+var (
+	coarseClockOnce sync.Once
+	coarseNowNano   atomic.Int64
+)
+
+func ensureCoarseClock() {
+	coarseClockOnce.Do(func() {
+		coarseNowNano.Store(time.Now().UnixNano())
+		go func() {
+			ticker := time.NewTicker(coarseClockInterval)
+			defer ticker.Stop()
+			for t := range ticker.C {
+				coarseNowNano.Store(t.UnixNano())
+			}
+		}()
+	})
+}
+
+// CoarseNowUnixNano returns a 250 ms cached UnixNano timestamp for hot-path telemetry
+// without invoking time.Now() on every packet read.
+func CoarseNowUnixNano() int64 {
+	ensureCoarseClock()
+	return coarseNowNano.Load()
+}
 
 // ActivityTracker records the timestamp (UnixNano) of the most recent inbound traffic
 // received on a physical tunnel connection (control or data frames).
@@ -22,6 +50,11 @@ func NewActivityTracker() *ActivityTracker {
 // Touch updates the last inbound activity timestamp to time.Now().
 func (t *ActivityTracker) Touch() {
 	t.TouchAt(time.Now())
+}
+
+// TouchCoarse updates the last inbound activity timestamp using the 250 ms cached coarse clock.
+func (t *ActivityTracker) TouchCoarse() {
+	t.lastInbound.Store(CoarseNowUnixNano())
 }
 
 // TouchAt updates the last inbound activity timestamp to ts.
@@ -65,11 +98,11 @@ func WrapActivityConn(conn net.Conn, tracker *ActivityTracker) *ActivityConn {
 	return &ActivityConn{Conn: conn, tracker: tracker}
 }
 
-// Read delegates to the underlying net.Conn and records inbound activity whenever n > 0.
+// Read delegates to the underlying net.Conn and records inbound activity using the coarse clock whenever n > 0.
 func (c *ActivityConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if n > 0 && c.tracker != nil {
-		c.tracker.Touch()
+		c.tracker.TouchCoarse()
 	}
 	return n, err
 }

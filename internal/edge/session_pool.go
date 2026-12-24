@@ -13,6 +13,11 @@ import (
 // ErrNoHealthySessions is returned when no live, non-draining mux session is available.
 var ErrNoHealthySessions = errors.New("no healthy tunnel sessions available")
 
+// sessionBandwidthWeightBytes converts recent per-session throughput (bytes/sec) into
+// ActiveStreams-equivalent scheduling weight (8 MiB/s == +1 stream weight), preventing
+// interactive streams from queuing behind saturated bulk streams.
+const sessionBandwidthWeightBytes = 8 * 1024 * 1024
+
 // PooledSession represents one authenticated multiplexed Exit connection registered on Edge.
 type PooledSession struct {
 	ID            string
@@ -22,6 +27,52 @@ type PooledSession struct {
 	Draining      atomic.Bool
 	Suspect       atomic.Bool
 	CreatedAt     time.Time
+
+	// Lock-free 1-second sliding byte-rate window for throughput-weighted scheduling.
+	rateSec       atomic.Int64
+	rateCurBytes  atomic.Int64
+	ratePrevBytes atomic.Int64
+}
+
+// RecordBytes records transferred bytes (called in 256 KiB batches) into this session's
+// lock-free 1-second rate window using the coarse clock.
+func (ps *PooledSession) RecordBytes(n int64) {
+	if n <= 0 {
+		return
+	}
+	nowSec := mux.CoarseNowUnixNano() / int64(time.Second)
+	prevSec := ps.rateSec.Load()
+	if prevSec == nowSec {
+		ps.rateCurBytes.Add(n)
+		return
+	}
+	if ps.rateSec.CompareAndSwap(prevSec, nowSec) {
+		prev := ps.rateCurBytes.Swap(n)
+		if nowSec-prevSec == 1 {
+			ps.ratePrevBytes.Store(prev)
+		} else {
+			ps.ratePrevBytes.Store(0)
+		}
+		return
+	}
+	ps.rateCurBytes.Add(n)
+}
+
+// RecentBytesPerSec returns an approximate recent byte rate (bytes/sec) for this session at nowSec.
+func (ps *PooledSession) RecentBytesPerSec(nowSec int64) int64 {
+	sec := ps.rateSec.Load()
+	if sec == 0 {
+		return 0
+	}
+	diff := nowSec - sec
+	switch {
+	case diff <= 0:
+		return ps.rateCurBytes.Load() + ps.ratePrevBytes.Load()/2
+	case diff == 1:
+		return ps.rateCurBytes.Load() / 2
+	default:
+		return 0
+	}
 }
 
 // LastInbound returns the most recent inbound activity time for this session (falling back to CreatedAt).
@@ -34,10 +85,14 @@ func (ps *PooledSession) LastInbound() time.Time {
 	return ps.CreatedAt
 }
 
-// SessionPool maintains all live Exit mux sessions on Edge and routes streams to the least-loaded healthy session.
+// SessionPool maintains all live Exit mux sessions on Edge and routes streams to the
+// least-loaded healthy session using a lock-free snapshot, throughput-weighted scoring,
+// and atomic round-robin tie-breaking.
 type SessionPool struct {
 	mu           sync.RWMutex
 	sessions     map[string]*PooledSession
+	snapshot     atomic.Pointer[[]*PooledSession]
+	rr           atomic.Uint64
 	readyCh      chan struct{}
 	onReady      func()
 	suspectAfter time.Duration
@@ -46,10 +101,21 @@ type SessionPool struct {
 
 // NewSessionPool creates an empty SessionPool.
 func NewSessionPool() *SessionPool {
-	return &SessionPool{
+	p := &SessionPool{
 		sessions: make(map[string]*PooledSession),
 		readyCh:  make(chan struct{}, 1),
 	}
+	empty := make([]*PooledSession, 0)
+	p.snapshot.Store(&empty)
+	return p
+}
+
+func (p *SessionPool) refreshSnapshotLocked() {
+	snap := make([]*PooledSession, 0, len(p.sessions))
+	for _, ps := range p.sessions {
+		snap = append(snap, ps)
+	}
+	p.snapshot.Store(&snap)
 }
 
 // SetOnReady registers a callback invoked whenever a new healthy session is added to the pool
@@ -94,6 +160,7 @@ func (p *SessionPool) AddSession(ps *PooledSession) (prevCount, newCount int) {
 	p.mu.Lock()
 	prevCount = p.liveCountLocked()
 	p.sessions[ps.ID] = ps
+	p.refreshSnapshotLocked()
 	newCount = p.liveCountLocked()
 	onReady := p.onReady
 	p.mu.Unlock()
@@ -118,6 +185,7 @@ func (p *SessionPool) RemoveSession(id string) (prevCount, newCount int) {
 	p.mu.Lock()
 	prevCount = p.liveCountLocked()
 	delete(p.sessions, id)
+	p.refreshSnapshotLocked()
 	newCount = p.liveCountLocked()
 	p.mu.Unlock()
 	return prevCount, newCount
@@ -134,39 +202,56 @@ func (p *SessionPool) MarkAllDraining() {
 
 // TotalActiveStreams returns the sum of active streams across all registered sessions.
 func (p *SessionPool) TotalActiveStreams() int64 {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
+	snapPtr := p.snapshot.Load()
+	if snapPtr == nil {
+		return 0
+	}
 	var total int64
-	for _, ps := range p.sessions {
+	for _, ps := range *snapPtr {
 		total += ps.ActiveStreams.Load()
 	}
 	return total
 }
 
-// AcquireLeastLoaded returns the healthy, non-draining session with the fewest active streams,
-// evicting any closed sessions encountered inline.
+// AcquireLeastLoaded returns the healthy, non-draining, non-suspect session with the lowest
+// combined load score (ActiveStreams + throughput weight) using a lock-free snapshot and
+// atomic round-robin tie-breaking.
 func (p *SessionPool) AcquireLeastLoaded() (*PooledSession, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	snapPtr := p.snapshot.Load()
+	if snapPtr == nil || len(*snapPtr) == 0 {
+		return nil, ErrNoHealthySessions
+	}
+	snap := *snapPtr
+	n := len(snap)
+	start := int(p.rr.Add(1) % uint64(n))
+	nowSec := mux.CoarseNowUnixNano() / int64(time.Second)
 
 	var best *PooledSession
-	var bestLoad int64 = math.MaxInt64
+	var bestScore int64 = math.MaxInt64
+	sawClosed := false
 
-	for id, ps := range p.sessions {
+	for i := 0; i < n; i++ {
+		ps := snap[(start+i)%n]
 		if ps.Session == nil || ps.Session.IsClosed() {
-			delete(p.sessions, id)
+			sawClosed = true
 			continue
 		}
 		if ps.Draining.Load() || ps.Suspect.Load() {
 			continue
 		}
-		load := ps.ActiveStreams.Load()
-		if load < bestLoad {
+		score := ps.ActiveStreams.Load() + ps.RecentBytesPerSec(nowSec)/sessionBandwidthWeightBytes
+		if score < bestScore {
 			best = ps
-			bestLoad = load
+			bestScore = score
+			if score == 0 {
+				break
+			}
 		}
 	}
 
+	if sawClosed {
+		p.EvictClosed()
+	}
 	if best == nil {
 		return nil, ErrNoHealthySessions
 	}
@@ -185,6 +270,9 @@ func (p *SessionPool) EvictClosed() int {
 			evicted++
 		}
 	}
+	if evicted > 0 {
+		p.refreshSnapshotLocked()
+	}
 	return evicted
 }
 
@@ -197,12 +285,13 @@ func (p *SessionPool) Count() int {
 
 // List returns a snapshot of all registered sessions.
 func (p *SessionPool) List() []*PooledSession {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	out := make([]*PooledSession, 0, len(p.sessions))
-	for _, ps := range p.sessions {
-		out = append(out, ps)
+	snapPtr := p.snapshot.Load()
+	if snapPtr == nil {
+		return nil
 	}
+	snap := *snapPtr
+	out := make([]*PooledSession, len(snap))
+	copy(out, snap)
 	return out
 }
 
@@ -219,6 +308,7 @@ func (p *SessionPool) CloseAll() {
 		all = append(all, ps)
 	}
 	p.sessions = make(map[string]*PooledSession)
+	p.refreshSnapshotLocked()
 	p.mu.Unlock()
 
 	for _, ps := range all {
@@ -245,14 +335,17 @@ func (p *SessionPool) EvaluateLiveness(now time.Time) (suspectCount int, evicted
 	p.mu.Lock()
 	suspectAfter := p.suspectAfter
 	deadAfter := p.deadAfter
+	changed := false
 	for id, ps := range p.sessions {
 		if ps.Session == nil || ps.Session.IsClosed() {
 			delete(p.sessions, id)
+			changed = true
 			continue
 		}
 		idle := now.Sub(ps.LastInbound())
 		if deadAfter > 0 && idle >= deadAfter {
 			delete(p.sessions, id)
+			changed = true
 			evicted = append(evicted, ps)
 			continue
 		}
@@ -262,6 +355,9 @@ func (p *SessionPool) EvaluateLiveness(now time.Time) (suspectCount int, evicted
 		} else {
 			ps.Suspect.Store(false)
 		}
+	}
+	if changed {
+		p.refreshSnapshotLocked()
 	}
 	p.mu.Unlock()
 

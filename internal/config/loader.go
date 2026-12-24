@@ -155,10 +155,10 @@ func (c *EdgeConfig) ApplyDefaults() {
 		c.Limits.MaxConnsPerIP = 128
 	}
 	if c.Performance.SmuxMaxRecvBuffer == 0 {
-		c.Performance.SmuxMaxRecvBuffer = 8 * 1024 * 1024
+		c.Performance.SmuxMaxRecvBuffer = 16 * 1024 * 1024
 	}
 	if c.Performance.SmuxMaxStreamBuffer == 0 {
-		c.Performance.SmuxMaxStreamBuffer = 1 * 1024 * 1024
+		c.Performance.SmuxMaxStreamBuffer = 4 * 1024 * 1024
 	}
 	if c.Performance.SmuxMaxFrameSize == 0 {
 		c.Performance.SmuxMaxFrameSize = 32768
@@ -212,10 +212,10 @@ func (c *ExitConfig) ApplyDefaults() {
 		c.Performance.CopyBufferSize = 32 * 1024
 	}
 	if c.Performance.SmuxMaxRecvBuffer == 0 {
-		c.Performance.SmuxMaxRecvBuffer = 8 * 1024 * 1024
+		c.Performance.SmuxMaxRecvBuffer = 16 * 1024 * 1024
 	}
 	if c.Performance.SmuxMaxStreamBuffer == 0 {
-		c.Performance.SmuxMaxStreamBuffer = 1 * 1024 * 1024
+		c.Performance.SmuxMaxStreamBuffer = 4 * 1024 * 1024
 	}
 	if c.Performance.SmuxMaxFrameSize == 0 {
 		c.Performance.SmuxMaxFrameSize = 32768

@@ -93,8 +93,8 @@ limits:
 
 performance:
   copy_buffer_size: 32768
-  smux_max_recv_buffer: 8388608
-  smux_max_stream_buffer: 1048576
+  smux_max_recv_buffer: 16777216
+  smux_max_stream_buffer: 4194304
   smux_max_frame_size: 32768
   max_total_listeners: 2048
 

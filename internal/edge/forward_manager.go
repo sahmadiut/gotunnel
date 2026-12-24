@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
@@ -110,9 +111,10 @@ type ForwardManager struct {
 	RejectedPortLimit atomic.Uint64
 	RejectedIPLimit   atomic.Uint64
 
-	limitMu   sync.Mutex
-	portConns map[uint16]int
-	ipConns   map[string]int
+	limitMu          sync.Mutex
+	portConns        map[uint16]*atomic.Int64
+	dynamicPortConns sync.Map // fallback for ports not pre-populated in rules (e.g. unit tests)
+	ipConns          map[string]int
 
 	mu             sync.Mutex
 	listeners      []boundListener
@@ -133,10 +135,12 @@ func NewForwardManager(cfg *config.EdgeConfig, rules []config.ResolvedForwardRul
 	}
 	rm := make(map[uint16]*RuleMetrics, len(rules))
 	pm := make(map[uint16]*RuleMetrics)
+	pc := make(map[uint16]*atomic.Int64)
 	for _, r := range rules {
 		rm[r.RuleID] = &RuleMetrics{}
 		for _, p := range r.ActivePorts {
 			pm[p] = &RuleMetrics{}
+			pc[p] = &atomic.Int64{}
 		}
 	}
 	gq := NewGraceQueue(cfg.Resilience.GraceQueueSize, cfg.Resilience.GracePeriod.Std())
@@ -147,7 +151,7 @@ func NewForwardManager(cfg *config.EdgeConfig, rules []config.ResolvedForwardRul
 		graceQueue:          gq,
 		dropSummaryInterval: defaultDropSummaryInterval,
 		logger:              logger,
-		portConns:           make(map[uint16]int),
+		portConns:           pc,
 		ipConns:             make(map[string]int),
 		ruleMetrics:         rm,
 		portMetrics:         pm,
@@ -366,7 +370,10 @@ func (fm *ForwardManager) acceptLoop(acceptCtx context.Context, streamCtx contex
 			continue
 		}
 
-		clientIP := remoteIPOnly(userConn.RemoteAddr())
+		var clientIP string
+		if fm.cfg.Limits.MaxConnsPerIP > 0 {
+			clientIP = remoteIPOnly(userConn.RemoteAddr())
+		}
 		if !fm.tryAcquireClientSlot(bl.port, clientIP) {
 			_ = userConn.Close()
 			continue
@@ -396,6 +403,10 @@ func (fm *ForwardManager) handleUserConn(ctx context.Context, rule config.Resolv
 		return
 	}
 
+	// Reserve session load immediately before OpenStream/header write to prevent burst thundering-herd.
+	ps.ActiveStreams.Add(1)
+	defer ps.ActiveStreams.Add(-1)
+
 	stream, err := ps.Session.OpenStream()
 	if err != nil {
 		if ps.Session.IsClosed() {
@@ -416,20 +427,24 @@ func (fm *ForwardManager) handleUserConn(ctx context.Context, rule config.Resolv
 		PortOffset: listenPort - rule.ListenStart,
 		Flags:      flags,
 	}
-	if err := protocol.WriteStreamHeader(stream, hdr); err != nil {
-		fm.logger.Debug("write stream header failed", logging.Rule(rule.Name), logging.Port(listenPort), "err", err)
+
+	// Coalesce StreamHeader (+ optional PROXY protocol v2) into a single Write (1 smux frame / 1 TLS record).
+	var stackBuf [64]byte
+	hdrBuf := bytes.NewBuffer(stackBuf[:0])
+	if err := protocol.WriteStreamHeader(hdrBuf, hdr); err != nil {
+		fm.logger.Debug("encode stream header failed", logging.Rule(rule.Name), logging.Port(listenPort), "err", err)
 		return
 	}
-
 	if rule.ProxyProtocol {
-		if err := transport.WriteProxyProtocolV2(stream, userConn.RemoteAddr(), userConn.LocalAddr()); err != nil {
-			fm.logger.Debug("write PROXY protocol v2 header failed", logging.Rule(rule.Name), logging.Port(listenPort), "err", err)
+		if err := transport.WriteProxyProtocolV2(hdrBuf, userConn.RemoteAddr(), userConn.LocalAddr()); err != nil {
+			fm.logger.Debug("encode PROXY protocol v2 header failed", logging.Rule(rule.Name), logging.Port(listenPort), "err", err)
 			return
 		}
 	}
-
-	ps.ActiveStreams.Add(1)
-	defer ps.ActiveStreams.Add(-1)
+	if err := writeFull(stream, hdrBuf.Bytes()); err != nil {
+		fm.logger.Debug("write stream header failed", logging.Rule(rule.Name), logging.Port(listenPort), "err", err)
+		return
+	}
 
 	rm := fm.ruleMetrics[rule.RuleID]
 	pm := fm.portMetrics[listenPort]
@@ -458,6 +473,7 @@ func (fm *ForwardManager) handleUserConn(ctx context.Context, rule config.Resolv
 		HalfCloseTimeout: relay.DefaultHalfCloseTimeout,
 		TXCounters:       txCounters,
 		RXCounters:       rxCounters,
+		OnBytes:          ps.RecordBytes,
 	})
 }
 
@@ -472,39 +488,81 @@ func remoteIPOnly(addr net.Addr) string {
 	return host
 }
 
+func writeFull(w net.Conn, data []byte) error {
+	for len(data) > 0 {
+		n, err := w.Write(data)
+		if err != nil {
+			return err
+		}
+		data = data[n:]
+	}
+	return nil
+}
+
+func (fm *ForwardManager) portCounter(port uint16) *atomic.Int64 {
+	if c := fm.portConns[port]; c != nil {
+		return c
+	}
+	if v, ok := fm.dynamicPortConns.Load(port); ok {
+		return v.(*atomic.Int64)
+	}
+	c := &atomic.Int64{}
+	actual, _ := fm.dynamicPortConns.LoadOrStore(port, c)
+	return actual.(*atomic.Int64)
+}
+
 func (fm *ForwardManager) tryAcquireClientSlot(port uint16, clientIP string) bool {
-	maxPerPort := fm.cfg.Limits.MaxConnsPerPort
+	maxPerPort := int64(fm.cfg.Limits.MaxConnsPerPort)
 	maxPerIP := fm.cfg.Limits.MaxConnsPerIP
 
-	fm.limitMu.Lock()
-	defer fm.limitMu.Unlock()
+	// Lock-free per-port limiter using pre-allocated atomic.Int64 counter.
+	var portCounter *atomic.Int64
+	if maxPerPort > 0 {
+		portCounter = fm.portCounter(port)
+		if portCounter != nil {
+			for {
+				cur := portCounter.Load()
+				if cur >= maxPerPort {
+					fm.RejectedPortLimit.Add(1)
+					return false
+				}
+				if portCounter.CompareAndSwap(cur, cur+1) {
+					break
+				}
+			}
+		}
+	}
 
-	if maxPerPort > 0 && fm.portConns[port] >= maxPerPort {
-		fm.RejectedPortLimit.Add(1)
-		return false
-	}
-	if maxPerIP > 0 && clientIP != "" && fm.ipConns[clientIP] >= maxPerIP {
-		fm.RejectedIPLimit.Add(1)
-		return false
-	}
-	fm.portConns[port]++
-	if clientIP != "" {
+	// Only acquire limitMu when per-IP limiting is actually enabled.
+	if maxPerIP > 0 && clientIP != "" {
+		fm.limitMu.Lock()
+		if fm.ipConns[clientIP] >= maxPerIP {
+			fm.limitMu.Unlock()
+			if portCounter != nil {
+				portCounter.Add(-1)
+			}
+			fm.RejectedIPLimit.Add(1)
+			return false
+		}
 		fm.ipConns[clientIP]++
+		fm.limitMu.Unlock()
 	}
 	return true
 }
 
 func (fm *ForwardManager) releaseClientSlot(port uint16, clientIP string) {
-	fm.limitMu.Lock()
-	defer fm.limitMu.Unlock()
-	if fm.portConns[port] > 0 {
-		fm.portConns[port]--
+	if fm.cfg.Limits.MaxConnsPerPort > 0 {
+		if portCounter := fm.portCounter(port); portCounter != nil {
+			portCounter.Add(-1)
+		}
 	}
-	if clientIP != "" {
+	if fm.cfg.Limits.MaxConnsPerIP > 0 && clientIP != "" {
+		fm.limitMu.Lock()
 		if fm.ipConns[clientIP] <= 1 {
 			delete(fm.ipConns, clientIP)
 		} else {
 			fm.ipConns[clientIP]--
 		}
+		fm.limitMu.Unlock()
 	}
 }

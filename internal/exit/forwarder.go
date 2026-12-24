@@ -414,9 +414,22 @@ func (f *Forwarder) ResolveTarget(hdr protocol.StreamHeader) (addr string, timeo
 }
 
 func (f *Forwarder) getMetrics(ruleID uint16, listenPort uint16) (*ruleMetrics, *ruleMetrics) {
+	f.mu.RLock()
+	r, ok := f.rules[ruleID]
+	if !ok {
+		f.mu.RUnlock()
+		return nil, nil
+	}
+	if pm, exists := r.portMetrics[listenPort]; exists {
+		rm := r.metrics
+		f.mu.RUnlock()
+		return rm, pm
+	}
+	f.mu.RUnlock()
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	r, ok := f.rules[ruleID]
+	r, ok = f.rules[ruleID]
 	if !ok {
 		return nil, nil
 	}
