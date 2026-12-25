@@ -132,6 +132,9 @@ func (c *EdgeConfig) ApplyDefaults() {
 	if c.Decoy.DialTimeout == 0 {
 		c.Decoy.DialTimeout = Duration(5 * time.Second)
 	}
+	if c.Decoy.IdleTimeout == 0 {
+		c.Decoy.IdleTimeout = Duration(30 * time.Second)
+	}
 	if strings.TrimSpace(c.Pool.Mux) == "" {
 		c.Pool.Mux = MuxSmux
 	}
@@ -147,6 +150,9 @@ func (c *EdgeConfig) ApplyDefaults() {
 	}
 	if c.Limits.MaxUnauthConns == 0 {
 		c.Limits.MaxUnauthConns = 64
+	}
+	if c.Limits.MaxDecoyConns == 0 {
+		c.Limits.MaxDecoyConns = 256
 	}
 	if c.Limits.MaxConnsPerPort == 0 {
 		c.Limits.MaxConnsPerPort = 2048

@@ -21,6 +21,7 @@ type DecoyRouter struct {
 	TLSAddr      string
 	HTTPUpstream string
 	DialTimeout  time.Duration
+	IdleTimeout  time.Duration
 
 	Stage1DecoyHits atomic.Uint64
 	Stage2DecoyHits atomic.Uint64
@@ -48,7 +49,7 @@ func (d *DecoyRouter) SpliceToTLSDecoy(ctx context.Context, clientConn net.Conn)
 	}
 	defer func() { _ = upstream.Close() }()
 
-	spliceBidirectional(ctx, clientConn, upstream)
+	spliceBidirectional(ctx, clientConn, upstream, d.IdleTimeout)
 	return nil
 }
 
@@ -90,7 +91,7 @@ func (d *DecoyRouter) FallbackToHTTPDecoy(ctx context.Context, clientConn net.Co
 	defer func() { _ = upstream.Close() }()
 
 	replayedClient := NewPeekedConn(clientConn, buffered)
-	spliceBidirectional(ctx, replayedClient, upstream)
+	spliceBidirectional(ctx, replayedClient, upstream, d.IdleTimeout)
 	return nil
 }
 
@@ -129,21 +130,56 @@ type closeWriter interface {
 	CloseWrite() error
 }
 
-func spliceBidirectional(ctx context.Context, a, b net.Conn) {
+func spliceBidirectional(ctx context.Context, a, b net.Conn, idleTimeout time.Duration) {
 	stop := context.AfterFunc(ctx, func() {
 		_ = a.Close()
 		_ = b.Close()
 	})
 	defer stop()
 
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 
 	copyDir := func(dst, src net.Conn) {
 		defer wg.Done()
-		_, _ = io.Copy(dst, src)
-		if cw, ok := dst.(closeWriter); ok {
-			_ = cw.CloseWrite()
+		if idleTimeout <= 0 {
+			_, _ = io.Copy(dst, src)
+			if cw, ok := dst.(closeWriter); ok {
+				_ = cw.CloseWrite()
+			}
+			return
+		}
+
+		buf := make([]byte, 32*1024)
+		for {
+			_ = src.SetReadDeadline(time.Now().Add(idleTimeout))
+			n, rErr := src.Read(buf)
+			if n > 0 {
+				lastActivity.Store(time.Now().UnixNano())
+				_ = dst.SetWriteDeadline(time.Now().Add(idleTimeout))
+				if _, wErr := dst.Write(buf[:n]); wErr != nil {
+					_ = a.Close()
+					_ = b.Close()
+					return
+				}
+			}
+			if rErr != nil {
+				if ne, ok := rErr.(net.Error); ok && ne.Timeout() {
+					if time.Since(time.Unix(0, lastActivity.Load())) < idleTimeout {
+						continue
+					}
+					_ = a.Close()
+					_ = b.Close()
+					return
+				}
+				if cw, ok := dst.(closeWriter); ok {
+					_ = cw.CloseWrite()
+				}
+				return
+			}
 		}
 	}
 

@@ -14,6 +14,7 @@ import (
 	"github.com/sahmadiut/gotunnel/internal/admin"
 	"github.com/sahmadiut/gotunnel/internal/config"
 	"github.com/sahmadiut/gotunnel/internal/logging"
+	"github.com/sahmadiut/gotunnel/internal/mux"
 	"github.com/sahmadiut/gotunnel/internal/protocol"
 	"github.com/sahmadiut/gotunnel/internal/relay"
 	"github.com/sahmadiut/gotunnel/internal/transport"
@@ -394,28 +395,10 @@ func (fm *ForwardManager) isClosed() bool {
 	return fm.closed
 }
 
+const maxOpenStreamAttempts = 3
+
 func (fm *ForwardManager) handleUserConn(ctx context.Context, rule config.ResolvedForwardRule, listenPort uint16, userConn net.Conn) {
 	defer func() { _ = userConn.Close() }()
-
-	ps, err := fm.graceQueue.WaitForSession(ctx, userConn, fm.pool.AcquireLeastLoaded)
-	if err != nil {
-		fm.logger.Debug("no healthy tunnel session for inbound connection", logging.Rule(rule.Name), logging.Port(listenPort), "err", err)
-		return
-	}
-
-	// Reserve session load immediately before OpenStream/header write to prevent burst thundering-herd.
-	ps.ActiveStreams.Add(1)
-	defer ps.ActiveStreams.Add(-1)
-
-	stream, err := ps.Session.OpenStream()
-	if err != nil {
-		if ps.Session.IsClosed() {
-			fm.pool.Remove(ps.ID)
-		}
-		fm.logger.Debug("open mux stream failed", logging.Rule(rule.Name), logging.Port(listenPort), "err", err)
-		return
-	}
-	defer func() { _ = stream.Close() }()
 
 	var flags byte
 	if rule.ProxyProtocol {
@@ -441,10 +424,52 @@ func (fm *ForwardManager) handleUserConn(ctx context.Context, rule config.Resolv
 			return
 		}
 	}
-	if err := writeFull(stream, hdrBuf.Bytes()); err != nil {
-		fm.logger.Debug("write stream header failed", logging.Rule(rule.Name), logging.Port(listenPort), "err", err)
+	hdrBytes := hdrBuf.Bytes()
+
+	var (
+		ps     *PooledSession
+		stream mux.MuxStream
+	)
+	for attempt := 0; attempt < maxOpenStreamAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return
+		}
+		cand, err := fm.graceQueue.WaitForSession(ctx, userConn, fm.pool.AcquireLeastLoaded)
+		if err != nil {
+			fm.logger.Debug("no healthy tunnel session for inbound connection", logging.Rule(rule.Name), logging.Port(listenPort), "err", err)
+			return
+		}
+
+		// Reserve session load immediately before OpenStream/header write to prevent burst thundering-herd.
+		cand.ActiveStreams.Add(1)
+
+		st, err := cand.Session.OpenStream()
+		if err != nil {
+			cand.ActiveStreams.Add(-1)
+			fm.pool.Remove(cand.ID)
+			fm.logger.Debug("open mux stream failed, evicting session and retrying",
+				logging.Rule(rule.Name), logging.Port(listenPort), "session_id", cand.ID, "attempt", attempt+1, "err", err)
+			continue
+		}
+
+		if err := writeFull(st, hdrBytes); err != nil {
+			_ = st.Close()
+			cand.ActiveStreams.Add(-1)
+			fm.pool.Remove(cand.ID)
+			fm.logger.Debug("write stream header failed, evicting session and retrying",
+				logging.Rule(rule.Name), logging.Port(listenPort), "session_id", cand.ID, "attempt", attempt+1, "err", err)
+			continue
+		}
+
+		ps = cand
+		stream = st
+		break
+	}
+	if stream == nil {
 		return
 	}
+	defer ps.ActiveStreams.Add(-1)
+	defer func() { _ = stream.Close() }()
 
 	rm := fm.ruleMetrics[rule.RuleID]
 	pm := fm.portMetrics[listenPort]

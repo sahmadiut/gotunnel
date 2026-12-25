@@ -36,6 +36,7 @@ decoy:
   http_upstream: "http://127.0.0.1:8080"
   peek_timeout: "3s"
   dial_timeout: "5s"
+  idle_timeout: "30s"
 
 forwards:
   # Single-port rule
@@ -84,8 +85,10 @@ resilience:
   grace_queue_size: 256
 
 limits:
-  # Max concurrent unauthenticated / decoy-probing tunnel handshakes
+  # Max concurrent unauthenticated tunnel handshakes (isolated from decoy traffic)
   max_unauth_conns: 64
+  # Max concurrent active Stage 1 / Stage 2 decoy connections
+  max_decoy_conns: 256
   # Max concurrent inbound client connections per forwarded listen port
   max_conns_per_port: 2048
   # Max concurrent inbound client connections per source IP (0 = unlimited)

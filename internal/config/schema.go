@@ -123,6 +123,7 @@ type DecoyConfig struct {
 	HTTPUpstream string   `yaml:"http_upstream"`
 	PeekTimeout  Duration `yaml:"peek_timeout"`
 	DialTimeout  Duration `yaml:"dial_timeout"`
+	IdleTimeout  Duration `yaml:"idle_timeout,omitempty"`
 }
 
 // ForwardRuleConfig defines a single-port or port-range forwarding rule in YAML.
@@ -149,6 +150,7 @@ type EdgePoolConfig struct {
 // EdgeLimitsConfig configures anti-abuse connection caps on Edge.
 type EdgeLimitsConfig struct {
 	MaxUnauthConns  int `yaml:"max_unauth_conns,omitempty"`
+	MaxDecoyConns   int `yaml:"max_decoy_conns,omitempty"`
 	MaxConnsPerPort int `yaml:"max_conns_per_port,omitempty"`
 	MaxConnsPerIP   int `yaml:"max_conns_per_ip,omitempty"`
 }

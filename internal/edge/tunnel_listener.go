@@ -32,7 +32,9 @@ type TunnelListener struct {
 
 	AuthFailures   atomic.Uint64
 	RejectedUnauth atomic.Uint64
+	RejectedDecoy  atomic.Uint64
 	unauthSem      chan struct{}
+	decoySem       chan struct{}
 
 	ln         net.Listener
 	connSeq    atomic.Uint64
@@ -73,15 +75,21 @@ func NewTunnelListener(
 		TLSAddr:      cfg.Decoy.TLSAddr,
 		HTTPUpstream: cfg.Decoy.HTTPUpstream,
 		DialTimeout:  cfg.Decoy.DialTimeout.Std(),
+		IdleTimeout:  cfg.Decoy.IdleTimeout.Std(),
 	}
 
 	var unauthSem chan struct{}
 	if cfg.Limits.MaxUnauthConns > 0 {
 		unauthSem = make(chan struct{}, cfg.Limits.MaxUnauthConns)
 	}
+	var decoySem chan struct{}
+	if cfg.Limits.MaxDecoyConns > 0 {
+		decoySem = make(chan struct{}, cfg.Limits.MaxDecoyConns)
+	}
 	return &TunnelListener{
 		cfg:        cfg,
 		unauthSem:  unauthSem,
+		decoySem:   decoySem,
 		tlsCfg:     tlsCfg,
 		nonceCache: nonceCache,
 		decoy:      decoy,
@@ -267,6 +275,34 @@ func logEdgeSessionLeft(logger *slog.Logger, id string, prevCount, newCount int)
 	}
 }
 
+func (t *TunnelListener) handshakeTimeout() time.Duration {
+	timeout := t.cfg.Auth.AuthTimeout.Std()
+	if peek := t.cfg.Decoy.PeekTimeout.Std(); peek > timeout {
+		timeout = peek
+	}
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	return timeout
+}
+
+// enterDecoy releases the unauthenticated handshake slot before acquiring a dedicated
+// decoy slot so long-lived decoy connections can never starve legitimate Exit handshakes.
+func (t *TunnelListener) enterDecoy(conn net.Conn, releaseUnauth func()) (func(), bool) {
+	releaseUnauth()
+	if t.decoySem == nil {
+		return func() {}, true
+	}
+	select {
+	case t.decoySem <- struct{}{}:
+		return func() { <-t.decoySem }, true
+	default:
+		t.RejectedDecoy.Add(1)
+		_ = conn.Close()
+		return nil, false
+	}
+}
+
 func (t *TunnelListener) handleConn(ctx context.Context, rawConn net.Conn) {
 	unauthReleased := false
 	releaseUnauth := func() {
@@ -289,13 +325,21 @@ func (t *TunnelListener) handleConn(ctx context.Context, rawConn net.Conn) {
 
 	// Stage 1: Non-TLS or non-ECH traffic splices directly to L4 TLS decoy.
 	if !info.IsTLS || !info.HasECH {
+		releaseDecoy, ok := t.enterDecoy(peeked, releaseUnauth)
+		if !ok {
+			return
+		}
+		defer releaseDecoy()
 		_ = t.decoy.SpliceToTLSDecoy(ctx, peeked)
 		return
 	}
 
-	// TLS 1.3 + ECH termination.
+	// TLS 1.3 + ECH termination with strict handshake deadline so stalled probes release unauthSem promptly.
 	tlsConn := tls.Server(peeked, t.tlsCfg)
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
+	hsCtx, hsCancel := context.WithTimeout(ctx, t.handshakeTimeout())
+	err = tlsConn.HandshakeContext(hsCtx)
+	hsCancel()
+	if err != nil {
 		_ = tlsConn.Close()
 		return
 	}
@@ -303,6 +347,11 @@ func (t *TunnelListener) handleConn(ctx context.Context, rawConn net.Conn) {
 	cs := tlsConn.ConnectionState()
 	// Stage 2: GREASE ECH or non-matching inner SNI falls back silently to HTTP decoy.
 	if !cs.ECHAccepted || cs.ServerName != t.cfg.TLS.InnerSNI {
+		releaseDecoy, ok := t.enterDecoy(tlsConn, releaseUnauth)
+		if !ok {
+			return
+		}
+		defer releaseDecoy()
 		_ = t.decoy.FallbackToHTTPDecoy(ctx, tlsConn, nil)
 		return
 	}
@@ -316,6 +365,11 @@ func (t *TunnelListener) handleConn(ctx context.Context, rawConn net.Conn) {
 	})
 	if err != nil {
 		t.AuthFailures.Add(1)
+		releaseDecoy, ok := t.enterDecoy(tlsConn, releaseUnauth)
+		if !ok {
+			return
+		}
+		defer releaseDecoy()
 		_ = t.decoy.FallbackToHTTPDecoy(ctx, tlsConn, buffered)
 		return
 	}
