@@ -150,6 +150,10 @@ sudo gotunnel tune --revert
 
 ## Parameter Reference
 
+> **Production Pool Tuning:**
+> - **Recommended `pool.size`:** Use `12` for standard workloads; increase to **`24`** for high-concurrency servers or high-latency/lossy WAN links (sweet spot; diminishing returns above 24–32). Avoid `1` in production.
+> - **Size `edge.pool.max_connections` for Rotation:** Always set `max_connections` to at least **2×–3× `exit.pool.size`** (e.g., `max_connections: 64` when `pool.size: 24`) so make-before-break draining sessions carrying long-lived streams do not block new replacement sessions.
+
 ### Edge Parameters (`edge.yaml` & `init edge`)
 
 | CLI Flag | YAML Key | Description |
