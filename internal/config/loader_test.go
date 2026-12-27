@@ -182,13 +182,173 @@ auth:
 func TestPoolDefaults(t *testing.T) {
 	var edgeCfg EdgeConfig
 	edgeCfg.ApplyDefaults()
-	if edgeCfg.Pool.MaxConnections != 24 {
-		t.Fatalf("EdgeConfig default Pool.MaxConnections = %d, want 24", edgeCfg.Pool.MaxConnections)
+	if edgeCfg.Pool.MaxConnections != 64 {
+		t.Fatalf("EdgeConfig default Pool.MaxConnections = %d, want 64", edgeCfg.Pool.MaxConnections)
+	}
+	if edgeCfg.Limits.MaxConnsPerIP != 512 {
+		t.Fatalf("EdgeConfig default Limits.MaxConnsPerIP = %d, want 512", edgeCfg.Limits.MaxConnsPerIP)
+	}
+	if edgeCfg.Limits.MaxConnsPerPort != 4096 {
+		t.Fatalf("EdgeConfig default Limits.MaxConnsPerPort = %d, want 4096", edgeCfg.Limits.MaxConnsPerPort)
+	}
+	if edgeCfg.Performance.SmuxMaxRecvBuffer != 8*1024*1024 {
+		t.Fatalf("EdgeConfig default SmuxMaxRecvBuffer = %d, want %d", edgeCfg.Performance.SmuxMaxRecvBuffer, 8*1024*1024)
+	}
+	if edgeCfg.Performance.SmuxMaxStreamBuffer != 2*1024*1024 {
+		t.Fatalf("EdgeConfig default SmuxMaxStreamBuffer = %d, want %d", edgeCfg.Performance.SmuxMaxStreamBuffer, 2*1024*1024)
+	}
+	if edgeCfg.Performance.CopyBufferSize != 32*1024 {
+		t.Fatalf("EdgeConfig default CopyBufferSize = %d, want %d", edgeCfg.Performance.CopyBufferSize, 32*1024)
+	}
+	if edgeCfg.Performance.SmuxMaxFrameSize != 32768 {
+		t.Fatalf("EdgeConfig default SmuxMaxFrameSize = %d, want 32768", edgeCfg.Performance.SmuxMaxFrameSize)
+	}
+	if edgeCfg.Resilience.SuspectAfter.Std() != 8*time.Second || edgeCfg.Resilience.DeadAfter.Std() != 25*time.Second {
+		t.Fatalf("EdgeConfig default suspect/dead = %v/%v, want 8s/25s", edgeCfg.Resilience.SuspectAfter.Std(), edgeCfg.Resilience.DeadAfter.Std())
 	}
 
 	var exitCfg ExitConfig
 	exitCfg.ApplyDefaults()
-	if exitCfg.Pool.Size != 12 {
-		t.Fatalf("ExitConfig default Pool.Size = %d, want 12", exitCfg.Pool.Size)
+	if exitCfg.Pool.Size != 24 {
+		t.Fatalf("ExitConfig default Pool.Size = %d, want 24", exitCfg.Pool.Size)
+	}
+	if exitCfg.Performance.SmuxMaxRecvBuffer != 8*1024*1024 {
+		t.Fatalf("ExitConfig default SmuxMaxRecvBuffer = %d, want %d", exitCfg.Performance.SmuxMaxRecvBuffer, 8*1024*1024)
+	}
+	if exitCfg.Performance.SmuxMaxStreamBuffer != 2*1024*1024 {
+		t.Fatalf("ExitConfig default SmuxMaxStreamBuffer = %d, want %d", exitCfg.Performance.SmuxMaxStreamBuffer, 2*1024*1024)
+	}
+	if exitCfg.Performance.CopyBufferSize != 32*1024 {
+		t.Fatalf("ExitConfig default CopyBufferSize = %d, want %d", exitCfg.Performance.CopyBufferSize, 32*1024)
+	}
+	if exitCfg.Performance.SmuxMaxFrameSize != 32768 {
+		t.Fatalf("ExitConfig default SmuxMaxFrameSize = %d, want 32768", exitCfg.Performance.SmuxMaxFrameSize)
+	}
+	if exitCfg.Resilience.SuspectAfter.Std() != 8*time.Second || exitCfg.Resilience.DeadAfter.Std() != 25*time.Second {
+		t.Fatalf("ExitConfig default suspect/dead = %v/%v, want 8s/25s", exitCfg.Resilience.SuspectAfter.Std(), exitCfg.Resilience.DeadAfter.Std())
+	}
+}
+
+func TestConfigValidation_PerformanceAndLivenessBounds(t *testing.T) {
+	cases := []struct {
+		name            string
+		yaml            string
+		wantErrContains string
+	}{
+		{
+			name: "edge smux_max_frame_size > 65535",
+			yaml: `
+mode: edge
+auth:
+  secret: "abc"
+forwards:
+  - name: "s"
+    listen: "0.0.0.0:8080"
+    target: "127.0.0.1:8080"
+performance:
+  smux_max_frame_size: 65536
+`,
+			wantErrContains: "smux_max_frame_size",
+		},
+		{
+			name: "edge smux_max_frame_size zero",
+			yaml: `
+mode: edge
+auth:
+  secret: "abc"
+forwards:
+  - name: "s"
+    listen: "0.0.0.0:8080"
+    target: "127.0.0.1:8080"
+performance:
+  smux_max_frame_size: 0
+`,
+			wantErrContains: "smux_max_frame_size",
+		},
+		{
+			name: "exit smux_max_frame_size negative",
+			yaml: `
+mode: exit
+server:
+  addr: "edge.example.com:443"
+auth:
+  secret: "abc"
+performance:
+  smux_max_frame_size: -1
+`,
+			wantErrContains: "smux_max_frame_size",
+		},
+		{
+			name: "edge stream buffer exceeds recv buffer",
+			yaml: `
+mode: edge
+auth:
+  secret: "abc"
+forwards:
+  - name: "s"
+    listen: "0.0.0.0:8080"
+    target: "127.0.0.1:8080"
+performance:
+  smux_max_recv_buffer: 1048576
+  smux_max_stream_buffer: 2097152
+`,
+			wantErrContains: "smux_max_stream_buffer",
+		},
+		{
+			name: "exit stream buffer exceeds recv buffer",
+			yaml: `
+mode: exit
+server:
+  addr: "edge.example.com:443"
+auth:
+  secret: "abc"
+performance:
+  smux_max_recv_buffer: 1048576
+  smux_max_stream_buffer: 2097152
+`,
+			wantErrContains: "smux_max_stream_buffer",
+		},
+		{
+			name: "edge dead_after equals suspect_after",
+			yaml: `
+mode: edge
+auth:
+  secret: "abc"
+forwards:
+  - name: "s"
+    listen: "0.0.0.0:8080"
+    target: "127.0.0.1:8080"
+resilience:
+  suspect_after: "10s"
+  dead_after: "10s"
+`,
+			wantErrContains: "dead_after",
+		},
+		{
+			name: "exit dead_after less than suspect_after",
+			yaml: `
+mode: exit
+server:
+  addr: "edge.example.com:443"
+auth:
+  secret: "abc"
+resilience:
+  suspect_after: "15s"
+  dead_after: "10s"
+`,
+			wantErrContains: "dead_after",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseConfig([]byte(tc.yaml))
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErrContains)
+			}
+			if !strings.Contains(err.Error(), tc.wantErrContains) {
+				t.Fatalf("expected error containing %q, got %q", tc.wantErrContains, err.Error())
+			}
+		})
 	}
 }

@@ -59,12 +59,19 @@ func ParseEdgeConfig(data []byte) (*EdgeConfig, error) {
 		Limits struct {
 			MaxConnsPerIP *int `yaml:"max_conns_per_ip"`
 		} `yaml:"limits"`
+		Performance struct {
+			SmuxMaxFrameSize *int `yaml:"smux_max_frame_size"`
+		} `yaml:"performance"`
 	}
 	_ = yaml.Unmarshal(data, &raw)
 	unlimitedPerIP := raw.Limits.MaxConnsPerIP != nil && *raw.Limits.MaxConnsPerIP == 0
+	explicitZeroFrameSize := raw.Performance.SmuxMaxFrameSize != nil && *raw.Performance.SmuxMaxFrameSize == 0
 	cfg.ApplyDefaults()
 	if unlimitedPerIP {
 		cfg.Limits.MaxConnsPerIP = 0
+	}
+	if explicitZeroFrameSize {
+		cfg.Performance.SmuxMaxFrameSize = 0
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -91,14 +98,21 @@ func ParseExitConfig(data []byte) (*ExitConfig, error) {
 		Pool struct {
 			RotationMaxAge *string `yaml:"rotation_max_age"`
 		} `yaml:"pool"`
+		Performance struct {
+			SmuxMaxFrameSize *int `yaml:"smux_max_frame_size"`
+		} `yaml:"performance"`
 	}
 	_ = yaml.Unmarshal(data, &raw)
 	disableRotation := raw.Pool.RotationMaxAge != nil && cfg.Pool.RotationMaxAge == 0
+	explicitZeroFrameSize := raw.Performance.SmuxMaxFrameSize != nil && *raw.Performance.SmuxMaxFrameSize == 0
 	cfg.ApplyDefaults()
 	if disableRotation {
 		// Explicit rotation_max_age: "0s" disables rotation.
 		cfg.Pool.RotationMinAge = 0
 		cfg.Pool.RotationMaxAge = 0
+	}
+	if explicitZeroFrameSize {
+		cfg.Performance.SmuxMaxFrameSize = 0
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -142,7 +156,7 @@ func (c *EdgeConfig) ApplyDefaults() {
 		c.Pool.MinConnections = 1
 	}
 	if c.Pool.MaxConnections == 0 {
-		c.Pool.MaxConnections = 24
+		c.Pool.MaxConnections = 64
 	}
 	applyResilienceDefaults(&c.Resilience, true)
 	if c.Performance.CopyBufferSize == 0 {
@@ -155,16 +169,16 @@ func (c *EdgeConfig) ApplyDefaults() {
 		c.Limits.MaxDecoyConns = 256
 	}
 	if c.Limits.MaxConnsPerPort == 0 {
-		c.Limits.MaxConnsPerPort = 2048
+		c.Limits.MaxConnsPerPort = 4096
 	}
 	if c.Limits.MaxConnsPerIP == 0 {
-		c.Limits.MaxConnsPerIP = 128
+		c.Limits.MaxConnsPerIP = 512
 	}
 	if c.Performance.SmuxMaxRecvBuffer == 0 {
-		c.Performance.SmuxMaxRecvBuffer = 16 * 1024 * 1024
+		c.Performance.SmuxMaxRecvBuffer = 8 * 1024 * 1024
 	}
 	if c.Performance.SmuxMaxStreamBuffer == 0 {
-		c.Performance.SmuxMaxStreamBuffer = 4 * 1024 * 1024
+		c.Performance.SmuxMaxStreamBuffer = 2 * 1024 * 1024
 	}
 	if c.Performance.SmuxMaxFrameSize == 0 {
 		c.Performance.SmuxMaxFrameSize = 32768
@@ -190,7 +204,7 @@ func (c *ExitConfig) ApplyDefaults() {
 		c.TLS.Fingerprint = "chrome"
 	}
 	if c.Pool.Size == 0 {
-		c.Pool.Size = 12
+		c.Pool.Size = 24
 	}
 	if strings.TrimSpace(c.Pool.Mux) == "" {
 		c.Pool.Mux = MuxSmux
@@ -218,10 +232,10 @@ func (c *ExitConfig) ApplyDefaults() {
 		c.Performance.CopyBufferSize = 32 * 1024
 	}
 	if c.Performance.SmuxMaxRecvBuffer == 0 {
-		c.Performance.SmuxMaxRecvBuffer = 16 * 1024 * 1024
+		c.Performance.SmuxMaxRecvBuffer = 8 * 1024 * 1024
 	}
 	if c.Performance.SmuxMaxStreamBuffer == 0 {
-		c.Performance.SmuxMaxStreamBuffer = 4 * 1024 * 1024
+		c.Performance.SmuxMaxStreamBuffer = 2 * 1024 * 1024
 	}
 	if c.Performance.SmuxMaxFrameSize == 0 {
 		c.Performance.SmuxMaxFrameSize = 32768
@@ -364,8 +378,13 @@ func (c *EdgeConfig) Validate() error {
 	if err := validateResilience(c.Resilience, true); err != nil {
 		return err
 	}
-	if c.Performance.CopyBufferSize <= 0 || c.Performance.SmuxMaxRecvBuffer <= 0 || c.Performance.SmuxMaxStreamBuffer <= 0 {
-		return errors.New("performance buffer sizes must be positive")
+	if err := validatePerformance(
+		c.Performance.CopyBufferSize,
+		c.Performance.SmuxMaxRecvBuffer,
+		c.Performance.SmuxMaxStreamBuffer,
+		c.Performance.SmuxMaxFrameSize,
+	); err != nil {
+		return err
 	}
 	if c.Performance.MaxTotalListeners <= 0 {
 		return errors.New("performance.max_total_listeners must be positive")
@@ -417,8 +436,13 @@ func (c *ExitConfig) Validate() error {
 	if err := validateResilience(c.Resilience, false); err != nil {
 		return err
 	}
-	if c.Performance.CopyBufferSize <= 0 || c.Performance.SmuxMaxRecvBuffer <= 0 || c.Performance.SmuxMaxStreamBuffer <= 0 {
-		return errors.New("performance buffer sizes must be positive")
+	if err := validatePerformance(
+		c.Performance.CopyBufferSize,
+		c.Performance.SmuxMaxRecvBuffer,
+		c.Performance.SmuxMaxStreamBuffer,
+		c.Performance.SmuxMaxFrameSize,
+	); err != nil {
+		return err
 	}
 	if err := validateLogging(c.Logging); err != nil {
 		return err
@@ -453,9 +477,25 @@ func validateFingerprint(fp string) error {
 	}
 }
 
+func validatePerformance(copyBuf, recvBuf, streamBuf, frameSize int) error {
+	if copyBuf <= 0 || recvBuf <= 0 || streamBuf <= 0 {
+		return errors.New("performance buffer sizes must be positive")
+	}
+	if frameSize <= 0 || frameSize > 65535 {
+		return errors.New("performance.smux_max_frame_size must be between 1 and 65535")
+	}
+	if streamBuf > recvBuf {
+		return errors.New("performance.smux_max_stream_buffer must be <= performance.smux_max_recv_buffer")
+	}
+	return nil
+}
+
 func validateResilience(r ResilienceConfig, isEdge bool) error {
 	if r.TCPUserTimeout <= 0 || r.TCPKeepaliveIdle <= 0 || r.TCPKeepaliveInterval <= 0 || r.TCPKeepaliveCount <= 0 {
 		return errors.New("resilience TCP timeout/keepalive parameters must be positive")
+	}
+	if r.DeadAfter <= r.SuspectAfter {
+		return errors.New("resilience.dead_after must be > resilience.suspect_after")
 	}
 	if r.SmuxKeepaliveInterval <= 0 || r.SmuxKeepaliveTimeout <= 0 {
 		return errors.New("resilience smux keepalive parameters must be positive")

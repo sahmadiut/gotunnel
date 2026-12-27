@@ -20,7 +20,7 @@ auth:
   secret: "<replace-with-64-char-hex-secret>"
 
 pool:
-  size: 12
+  size: 24
   mux: "smux" # smux v2
   prewarm: true
   dial_timeout: "10s"
@@ -57,8 +57,8 @@ target_overrides:
 
 performance:
   copy_buffer_size: 32768
-  smux_max_recv_buffer: 16777216
-  smux_max_stream_buffer: 4194304
+  smux_max_recv_buffer: 8388608
+  smux_max_stream_buffer: 2097152
   smux_max_frame_size: 32768
 
 logging:

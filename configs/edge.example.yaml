@@ -65,7 +65,7 @@ forwards:
 pool:
   mux: "smux" # smux v2
   min_connections: 2
-  max_connections: 24
+  max_connections: 64
 
 resilience:
   tcp_user_timeout: "30s"
@@ -90,14 +90,14 @@ limits:
   # Max concurrent active Stage 1 / Stage 2 decoy connections
   max_decoy_conns: 256
   # Max concurrent inbound client connections per forwarded listen port
-  max_conns_per_port: 2048
+  max_conns_per_port: 4096
   # Max concurrent inbound client connections per source IP (0 = unlimited)
-  max_conns_per_ip: 128
+  max_conns_per_ip: 512
 
 performance:
   copy_buffer_size: 32768
-  smux_max_recv_buffer: 16777216
-  smux_max_stream_buffer: 4194304
+  smux_max_recv_buffer: 8388608
+  smux_max_stream_buffer: 2097152
   smux_max_frame_size: 32768
   max_total_listeners: 2048
 

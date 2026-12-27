@@ -13,7 +13,7 @@ const (
 	DefaultKeepAliveInterval = 10 * time.Second
 	DefaultKeepAliveTimeout  = 30 * time.Second
 	DefaultMaxReceiveBuffer  = 8 * 1024 * 1024 // 8 MiB
-	DefaultMaxStreamBuffer   = 1 * 1024 * 1024 // 1 MiB
+	DefaultMaxStreamBuffer   = 2 * 1024 * 1024 // 2 MiB
 	DefaultMaxFrameSize      = 32768           // 32 KiB
 )
 

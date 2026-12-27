@@ -48,7 +48,7 @@ If a sibling `checksums.txt` exists in the same directory as the archive, `insta
 - **Two-Stage Decoy Routing**:
   - **Stage 1 (L4)**: Non-TLS or non-ECH probes splice directly at the TCP layer to a real TLS decoy (`decoy.tls_addr`).
   - **Stage 2 (Silent HTTP Fallback)**: GREASE/invalid ECH, mismatched inner SNI, or failed HMAC silently replay to `decoy.http_upstream` with zero error leaks.
-- **Multiplexed Pool & Zero-Alloc Relay**: Uses `smux` v2 (8 MiB receive window, 1 MiB per-stream window, 32 KiB max frame size) over a supervised, staggered-dial multi-connection pool with 32 KiB `sync.Pool` bidirectional relay buffers, clean TCP half-close propagation with idle timeout, and a 6-byte binary stream header.
+- **Multiplexed Pool & Zero-Alloc Relay**: Uses `smux` v2 (8 MiB receive window, 2 MiB per-stream window, 32 KiB max frame size) over a supervised, staggered-dial multi-connection pool with 32 KiB `sync.Pool` bidirectional relay buffers, clean TCP half-close propagation with idle timeout, and a 6-byte binary stream header.
 - **First-Class Port Ranges & PROXY Protocol v2**: Single ports, contiguous 1:1 ranges, shifted ranges, many-to-one fan-in, `exclude_ports`, Exit-side `target_overrides`, and optional PROXY protocol v2 headers.
 - **Anti-DPI & Self-Healing Resilience**: Two-stage per-session liveness (`Suspect`/`Dead`), randomized control heartbeats with random padding, graceful background connection rotation, event-driven zero-polling `GraceQueue` on Edge, per-slot Exponential Backoff + Full Jitter with 5s Healthy Reset on Exit, anti-abuse connection caps (`limits`), graceful `Drain` on `SIGTERM`/`SIGINT`, and local Unix socket observability (`gotunnel status`).
 
@@ -91,7 +91,7 @@ gotunnel token decode 'GTK1.<payload>'
 ```bash
 gotunnel init exit \
   --token 'GTK1.<payload>' \
-  --pool-size 12 \
+  --pool-size 24 \
   --fingerprint chrome \
   --tls-engine utls \
   --out /etc/gotunnel/exit.yaml
@@ -208,8 +208,8 @@ forwards:
 
 | CLI Flag | YAML Key | Description |
 | :--- | :--- | :--- |
-| `--pool-size` | `pool.size` | Number of persistent multiplexed tunnel connections kept open to Edge (default **`12`**; Edge defaults to `pool.max_connections: 24` for 2× rotation headroom; slot 0 dials immediately and remaining slots stagger by 100–500 ms). Recommended ranges: **`4–6`** for light/personal traffic, **`8–12`** for medium or busy multi-user servers, **`12–16`** for heavy throughput or high-latency links. |
-| `--mux` | `pool.mux` | Stream multiplexer engine: **`smux`** (smux v2; 8 MiB receive window, 1 MiB stream window, 32 KiB max frame size). |
+| `--pool-size` | `pool.size` | Number of persistent multiplexed tunnel connections kept open to Edge (default **`24`**; Edge defaults to `pool.max_connections: 64` for rotation headroom; slot 0 dials immediately and remaining slots stagger by 100–500 ms). Recommended ranges: **`12`** for standard workloads, **`24`** for high-concurrency servers or high-latency/lossy WAN links. |
+| `--mux` | `pool.mux` | Stream multiplexer engine: **`smux`** (smux v2; 8 MiB receive window, 2 MiB stream window, 32 KiB max frame size). |
 | *(config)* | `pool.rotation_min_age` / `rotation_max_age` | Graceful background connection rotation window (defaults `20m`–`60m`; set both to `0s` to disable). Dials a fresh replacement first and drains the old session without interrupting active streams. |
 | `--tls-engine` | `tls.engine` | **`utls`** (default; mimics real browser TLS fingerprints) or **`stdlib`** (Go standard library TLS 1.3; simpler fallback if a specific uTLS fingerprint ever has compatibility issues). |
 | `--fingerprint` | `tls.fingerprint` | Browser ClientHello fingerprint used when `tls.engine: utls`: `chrome` (default), `firefox`, `safari`, or `randomized` (selects one browser profile at startup and keeps it consistent for the process lifetime). |
@@ -229,8 +229,8 @@ forwards:
 | `resilience.smux_keepalive_interval` / `timeout` | `10s` / `30s` | Multiplexer-layer keepalive pings and dead-session timeout (always aligned at or above `dead_after + 5s`). |
 | `auth.max_clock_skew` | `120s` *(Edge)* | Allowed clock drift between Edge and Exit for EKM-HMAC handshake timestamps. |
 | `limits.max_unauth_conns` | `64` *(Edge)* | Maximum concurrent unauthenticated / decoy-probing connections on Edge's tunnel port. |
-| `limits.max_conns_per_port` | `2048` *(Edge)* | Maximum concurrent inbound client connections per forwarded listen port. |
-| `limits.max_conns_per_ip` | `128` *(Edge)* | Maximum concurrent inbound client connections per source IP (`0` disables the per-IP cap). |
+| `limits.max_conns_per_port` | `4096` *(Edge)* | Maximum concurrent inbound client connections per forwarded listen port. |
+| `limits.max_conns_per_ip` | `512` *(Edge)* | Maximum concurrent inbound client connections per source IP (`0` disables the per-IP cap). |
 
 See `configs/edge.example.yaml` and `configs/exit.example.yaml` for complete annotated configuration files.
 
