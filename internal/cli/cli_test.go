@@ -332,3 +332,29 @@ func TestCLI_InitEdge_ExplicitPublicHostOverridesAutoDetect(t *testing.T) {
 		t.Errorf("expected default-443 forward rule, got %+v", edgeCfg.Forwards)
 	}
 }
+
+func TestCLI_ProbeKeepsOneShotAndAddsEdgeExit(t *testing.T) {
+	out, err := runCLI(t, "probe", "--help")
+	if err != nil {
+		t.Fatalf("probe --help failed: %v", err)
+	}
+	for _, want := range []string{"--host", "--url", "edge", "exit"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("probe help missing %q:\n%s", want, out)
+		}
+	}
+
+	edgeHelp, err := runCLI(t, "probe", "edge", "--help")
+	if err != nil {
+		t.Fatalf("probe edge --help failed: %v", err)
+	}
+	for _, want := range []string{"--peer", "--https-url"} {
+		if !strings.Contains(edgeHelp, want) {
+			t.Fatalf("probe edge help missing %q:\n%s", want, edgeHelp)
+		}
+	}
+
+	if _, err := runCLI(t, "probe", "exit"); err == nil {
+		t.Fatal("probe exit without --peer should fail")
+	}
+}
