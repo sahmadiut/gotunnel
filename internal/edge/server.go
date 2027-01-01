@@ -28,6 +28,7 @@ type Server struct {
 	pool           *SessionPool
 	control        *ControlServer
 	tunnel         *TunnelListener
+	dialer         *DirectDialer
 	forward        *ForwardManager
 	adminSrv       *admin.Server
 	rateSampler    *admin.RateSampler
@@ -40,7 +41,8 @@ type Server struct {
 	livenessDone   chan struct{}
 	pingProbeSeq   atomic.Uint64
 
-	shutdownOnce sync.Once
+	shutdownOnce     sync.Once
+	listenersStarted bool
 }
 
 // NewServer constructs a fully validated Edge Server.
@@ -67,12 +69,18 @@ func NewServer(cfg *config.EdgeConfig, tlsCfg *tls.Config, logger *slog.Logger) 
 	forward := NewForwardManager(cfg, rules, pool, logger)
 	pool.SetOnReady(forward.GraceQueue().NotifyPoolReady)
 
+	var dialer *DirectDialer
+	if config.IsDirect(cfg.Link.Topology) {
+		dialer = NewDirectDialer(cfg, pool, control, logger)
+	}
+
 	s := &Server{
 		cfg:           cfg,
 		rules:         rules,
 		pool:          pool,
 		control:       control,
 		tunnel:        tunnel,
+		dialer:        dialer,
 		forward:       forward,
 		rateSampler:   admin.NewRateSampler(forward.ByteTotals, time.Second),
 		healthTracker: admin.NewHealthTracker(admin.DefaultHealthHoldDuration),
@@ -448,9 +456,15 @@ func (s *Server) logStartupSummary(boundTunnelAddr string) {
 // StartListeners binds the tunnel listener, forward listeners, and local admin Unix socket,
 // logs the startup summary, and returns the bound tunnel address.
 func (s *Server) StartListeners(ctx context.Context) (net.Addr, error) {
-	tunnelAddr, err := s.tunnel.Listen(ctx)
-	if err != nil {
-		return nil, err
+	var tunnelAddr net.Addr
+	if s.dialer != nil {
+		tunnelAddr = directDialAddr(s.cfg.Link.PeerAddr)
+	} else {
+		var err error
+		tunnelAddr, err = s.tunnel.Listen(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := s.forward.Start(ctx); err != nil {
 		_ = s.tunnel.Close()
@@ -465,6 +479,7 @@ func (s *Server) StartListeners(ctx context.Context) (net.Addr, error) {
 	s.rateSampler.Start(context.Background())
 	s.startLivenessLoop()
 	s.logStartupSummary(tunnelAddr.String())
+	s.listenersStarted = true
 	_ = service.NotifyReady()
 	return tunnelAddr, nil
 }
@@ -472,12 +487,17 @@ func (s *Server) StartListeners(ctx context.Context) (net.Addr, error) {
 // Run starts listeners (if not already started) and serves until ctx is cancelled,
 // then performs graceful Drain shutdown.
 func (s *Server) Run(ctx context.Context) error {
-	if s.tunnel.ln == nil {
+	if !s.listenersStarted {
 		if _, err := s.StartListeners(ctx); err != nil {
 			return err
 		}
 	}
-	err := s.tunnel.Serve(ctx)
+	var err error
+	if s.dialer != nil {
+		err = s.dialer.Run(ctx)
+	} else {
+		err = s.tunnel.Serve(ctx)
+	}
 	s.Shutdown()
 	return err
 }
@@ -510,6 +530,9 @@ func (s *Server) Shutdown() {
 		// 4. Force-close remaining streams, tunnel listener, pooled sessions, and admin socket.
 		s.forward.Close()
 		_ = s.tunnel.Close()
+		if s.dialer != nil {
+			s.dialer.Close()
+		}
 		s.pool.CloseAll()
 		s.tunnel.CancelConnections()
 		s.stopLivenessLoop()

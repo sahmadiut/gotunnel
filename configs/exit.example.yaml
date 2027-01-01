@@ -4,6 +4,16 @@
 
 mode: exit
 
+# Must match the Edge token/config. ICMP requires root or CAP_NET_RAW.
+link:
+  topology: reverse   # reverse | direct
+  transport: tls      # tls | icmp
+  icmp_poll_interval: "20ms"
+  icmp_mtu: 1200
+
+# listen:
+#   tunnel_addr: "0.0.0.0:2087"  # required when topology=direct
+
 server:
   addr: "edge.example.com:443"
   admin_socket: "/run/gotunnel/exit.sock"
@@ -14,6 +24,10 @@ tls:
   inner_sni: "tunnel.internal"
   outer_sni: "cdn.example.com"
   ech_config_list: "<base64-ech-config-list>"
+  # Direct topology only (Exit becomes the TLS/ECH server):
+  # ech_private_key: "<base64-ech-private-key>"
+  # cert_file: "/etc/gotunnel/inner.crt"
+  # key_file: "/etc/gotunnel/inner.key"
   insecure_skip_verify: true
 
 auth:

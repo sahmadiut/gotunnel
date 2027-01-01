@@ -4,6 +4,14 @@
 
 mode: edge
 
+# reverse+tls is the default. Use icmp when TCP is blocked; use direct when Edge must dial Exit.
+link:
+  topology: reverse   # reverse | direct
+  transport: tls      # tls | icmp
+  # peer_addr: "exit.example.com:2087"  # required for topology=direct
+  icmp_poll_interval: "20ms"
+  icmp_mtu: 1200
+
 listen:
   tunnel_addr: "0.0.0.0:443"
   public_host: "edge.example.com"

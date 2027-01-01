@@ -179,6 +179,27 @@ auth:
 	}
 }
 
+func TestLoadEdgeConfig_LegacyYAMLDefaultsToReverseTLS(t *testing.T) {
+	yamlData := `
+mode: edge
+listen:
+  tunnel_addr: "0.0.0.0:443"
+auth:
+  secret: "c2VjcmV0LWtleQ=="
+forwards:
+  - name: "ssh"
+    listen: "0.0.0.0:2222"
+    target: "127.0.0.1:22"
+`
+	cfg, err := ParseEdgeConfig([]byte(yamlData))
+	if err != nil {
+		t.Fatalf("ParseEdgeConfig: %v", err)
+	}
+	if cfg.Link.Topology != TopologyReverse || cfg.Link.Transport != TransportTLS {
+		t.Fatalf("legacy defaults = topology %q transport %q", cfg.Link.Topology, cfg.Link.Transport)
+	}
+}
+
 func TestPoolDefaults(t *testing.T) {
 	var edgeCfg EdgeConfig
 	edgeCfg.ApplyDefaults()

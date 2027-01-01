@@ -26,6 +26,9 @@ type TokenPayload struct {
 	InnerSNI      string `json:"isni"`
 	OuterSNI      string `json:"osni"`
 	ECHConfigList string `json:"ech"`
+	Topology      string `json:"topo,omitempty"`
+	Transport     string `json:"tr,omitempty"`
+	ECHPrivateKey string `json:"echk,omitempty"`
 }
 
 // EncodeToken serializes TokenPayload to JSON, appends a 4-byte big-endian IEEE CRC32 checksum,
@@ -108,6 +111,23 @@ func validateTokenPayload(p TokenPayload) error {
 	}
 	if strings.TrimSpace(p.ECHConfigList) == "" {
 		return errors.New("token missing required field: ech (ech_config_list)")
+	}
+	if p.Topology != "" {
+		switch strings.ToLower(strings.TrimSpace(p.Topology)) {
+		case TopologyReverse, TopologyDirect:
+		default:
+			return fmt.Errorf("token has invalid topology %q", p.Topology)
+		}
+	}
+	if p.Transport != "" {
+		switch strings.ToLower(strings.TrimSpace(p.Transport)) {
+		case TransportTLS, TransportICMP:
+		default:
+			return fmt.Errorf("token has invalid transport %q", p.Transport)
+		}
+	}
+	if IsDirect(p.Topology) && strings.TrimSpace(p.ECHPrivateKey) == "" {
+		return errors.New("token missing required field: echk (ech_private_key) for direct topology")
 	}
 	return nil
 }

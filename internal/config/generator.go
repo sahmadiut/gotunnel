@@ -64,6 +64,9 @@ type EdgeInitOptions struct {
 	ForwardRanges    []string
 	ECHGenerator     ECHKeyGenerator
 	PublicIPDetector PublicIPDetector
+	Topology         string
+	Transport        string
+	PeerAddr         string
 }
 
 // ExitInitOptions holds CLI options for generating an initial ExitConfig from a Join Token.
@@ -171,8 +174,31 @@ func BuildEdgeConfig(opts EdgeInitOptions) (*EdgeConfig, string, error) {
 		})
 	}
 
+	topology := strings.ToLower(strings.TrimSpace(opts.Topology))
+	if topology == "" {
+		topology = TopologyReverse
+	}
+	transport := strings.ToLower(strings.TrimSpace(opts.Transport))
+	if transport == "" {
+		transport = TransportTLS
+	}
+	peerAddr := strings.TrimSpace(opts.PeerAddr)
+	if topology == TopologyDirect && peerAddr == "" {
+		return nil, "", fmt.Errorf("--peer-addr is required for direct topology (Exit public host:port)")
+	}
+
+	tokenAddr := net.JoinHostPort(publicHost, strconv.Itoa(int(tunnelPort)))
+	if topology == TopologyDirect {
+		tokenAddr = peerAddr
+	}
+
 	cfg := &EdgeConfig{
 		Mode: ModeEdge,
+		Link: LinkConfig{
+			Topology:  topology,
+			Transport: transport,
+			PeerAddr:  peerAddr,
+		},
 		Listen: EdgeListenConfig{
 			TunnelAddr: net.JoinHostPort("0.0.0.0", strconv.Itoa(int(tunnelPort))),
 			PublicHost: publicHost,
@@ -200,14 +226,20 @@ func BuildEdgeConfig(opts EdgeInitOptions) (*EdgeConfig, string, error) {
 		return nil, "", err
 	}
 
-	token, err := EncodeToken(TokenPayload{
+	tokenPayload := TokenPayload{
 		Version:       TokenVersion,
-		Addr:          net.JoinHostPort(publicHost, strconv.Itoa(int(tunnelPort))),
+		Addr:          tokenAddr,
 		Secret:        secret,
 		InnerSNI:      innerSNI,
 		OuterSNI:      outerSNI,
 		ECHConfigList: echMat.ConfigList,
-	})
+		Topology:      topology,
+		Transport:     transport,
+	}
+	if topology == TopologyDirect {
+		tokenPayload.ECHPrivateKey = echMat.PrivateKey
+	}
+	token, err := EncodeToken(tokenPayload)
 	if err != nil {
 		return nil, "", err
 	}
@@ -222,8 +254,21 @@ func BuildExitConfig(opts ExitInitOptions) (*ExitConfig, error) {
 		return nil, err
 	}
 
+	topology := strings.ToLower(strings.TrimSpace(payload.Topology))
+	if topology == "" {
+		topology = TopologyReverse
+	}
+	transport := strings.ToLower(strings.TrimSpace(payload.Transport))
+	if transport == "" {
+		transport = TransportTLS
+	}
+
 	cfg := &ExitConfig{
 		Mode: ModeExit,
+		Link: LinkConfig{
+			Topology:  topology,
+			Transport: transport,
+		},
 		Server: ExitServerConfig{
 			Addr: payload.Addr,
 		},
@@ -233,6 +278,7 @@ func BuildExitConfig(opts ExitInitOptions) (*ExitConfig, error) {
 			InnerSNI:           payload.InnerSNI,
 			OuterSNI:           payload.OuterSNI,
 			ECHConfigList:      payload.ECHConfigList,
+			ECHPrivateKey:      payload.ECHPrivateKey,
 			InsecureSkipVerify: true, // Edge init generates a self-signed inner cert; authenticity is guaranteed by static ECH + EKM-HMAC mutual auth.
 		},
 		Auth: ExitAuthConfig{
@@ -243,6 +289,16 @@ func BuildExitConfig(opts ExitInitOptions) (*ExitConfig, error) {
 			Mux:     strings.TrimSpace(opts.Mux),
 			Prewarm: true,
 		},
+	}
+
+	if topology == TopologyDirect {
+		_, port, err := net.SplitHostPort(payload.Addr)
+		if err != nil {
+			port = "443"
+		}
+		cfg.Listen.TunnelAddr = net.JoinHostPort("0.0.0.0", port)
+		cfg.TLS.CertFile = "/etc/gotunnel/inner.crt"
+		cfg.TLS.KeyFile = "/etc/gotunnel/inner.key"
 	}
 
 	cfg.ApplyDefaults()

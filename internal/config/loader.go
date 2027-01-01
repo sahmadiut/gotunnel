@@ -111,6 +111,7 @@ func (c *EdgeConfig) ApplyDefaults() {
 	if strings.TrimSpace(c.Mode) == "" {
 		c.Mode = ModeEdge
 	}
+	applyLinkDefaults(&c.Link)
 	if strings.TrimSpace(c.Listen.TunnelAddr) == "" {
 		c.Listen.TunnelAddr = "0.0.0.0:443"
 	}
@@ -143,6 +144,26 @@ func (c *EdgeConfig) ApplyDefaults() {
 	}
 	if c.Pool.MaxConnections == 0 {
 		c.Pool.MaxConnections = 24
+	}
+	if c.Pool.Size == 0 {
+		if IsICMP(c.Link.Transport) {
+			c.Pool.Size = DefaultICMPPoolSize
+		} else {
+			c.Pool.Size = 12
+		}
+	}
+	if c.Pool.DialTimeout == 0 {
+		c.Pool.DialTimeout = Duration(10 * time.Second)
+	}
+	if strings.TrimSpace(c.TLS.Engine) == "" {
+		c.TLS.Engine = TLSEngineUTLS
+	}
+	if strings.TrimSpace(c.TLS.Fingerprint) == "" {
+		c.TLS.Fingerprint = "chrome"
+	}
+	if IsDirect(c.Link.Topology) && !c.TLS.InsecureSkipVerify {
+		// Direct Edge dials Exit's init-generated self-signed inner cert.
+		c.TLS.InsecureSkipVerify = true
 	}
 	applyResilienceDefaults(&c.Resilience, true)
 	if c.Performance.CopyBufferSize == 0 {
@@ -180,6 +201,10 @@ func (c *ExitConfig) ApplyDefaults() {
 	if strings.TrimSpace(c.Mode) == "" {
 		c.Mode = ModeExit
 	}
+	applyLinkDefaults(&c.Link)
+	if strings.TrimSpace(c.Listen.TunnelAddr) == "" {
+		c.Listen.TunnelAddr = "0.0.0.0:443"
+	}
 	if strings.TrimSpace(c.Server.AdminSocket) == "" {
 		c.Server.AdminSocket = "/run/gotunnel/exit.sock"
 	}
@@ -190,7 +215,11 @@ func (c *ExitConfig) ApplyDefaults() {
 		c.TLS.Fingerprint = "chrome"
 	}
 	if c.Pool.Size == 0 {
-		c.Pool.Size = 12
+		if IsICMP(c.Link.Transport) {
+			c.Pool.Size = DefaultICMPPoolSize
+		} else {
+			c.Pool.Size = 12
+		}
 	}
 	if strings.TrimSpace(c.Pool.Mux) == "" {
 		c.Pool.Mux = MuxSmux
@@ -337,7 +366,26 @@ func (c *EdgeConfig) Validate() error {
 	if strings.ToLower(strings.TrimSpace(c.Mode)) != ModeEdge {
 		return fmt.Errorf("edge config mode must be %q, got %q", ModeEdge, c.Mode)
 	}
-	if strings.TrimSpace(c.Listen.TunnelAddr) == "" {
+	if err := validateLink(c.Link, true); err != nil {
+		return err
+	}
+	if IsDirect(c.Link.Topology) {
+		if strings.TrimSpace(c.Link.PeerAddr) == "" {
+			return errors.New("link.peer_addr must not be empty in direct topology")
+		}
+		if err := validateTLSEngine(c.TLS.Engine); err != nil {
+			return fmt.Errorf("tls.engine: %w", err)
+		}
+		if err := validateFingerprint(c.TLS.Fingerprint); err != nil {
+			return fmt.Errorf("tls.fingerprint: %w", err)
+		}
+		if c.Pool.Size < 1 {
+			return errors.New("pool.size must be >= 1")
+		}
+		if c.Pool.DialTimeout <= 0 {
+			return errors.New("pool.dial_timeout must be positive")
+		}
+	} else if strings.TrimSpace(c.Listen.TunnelAddr) == "" {
 		return errors.New("listen.tunnel_addr must not be empty")
 	}
 	if strings.TrimSpace(c.Auth.Secret) == "" {
@@ -387,7 +435,20 @@ func (c *ExitConfig) Validate() error {
 	if strings.ToLower(strings.TrimSpace(c.Mode)) != ModeExit {
 		return fmt.Errorf("exit config mode must be %q, got %q", ModeExit, c.Mode)
 	}
-	if strings.TrimSpace(c.Server.Addr) == "" {
+	if err := validateLink(c.Link, false); err != nil {
+		return err
+	}
+	if IsDirect(c.Link.Topology) {
+		if strings.TrimSpace(c.Listen.TunnelAddr) == "" {
+			return errors.New("listen.tunnel_addr must not be empty in direct topology")
+		}
+		if strings.TrimSpace(c.TLS.CertFile) == "" || strings.TrimSpace(c.TLS.KeyFile) == "" {
+			return errors.New("tls.cert_file and tls.key_file are required in direct topology")
+		}
+		if strings.TrimSpace(c.TLS.ECHPrivateKey) == "" {
+			return errors.New("tls.ech_private_key is required in direct topology")
+		}
+	} else if strings.TrimSpace(c.Server.Addr) == "" {
 		return errors.New("server.addr must not be empty")
 	}
 	if err := validateTLSEngine(c.TLS.Engine); err != nil {
@@ -424,6 +485,62 @@ func (c *ExitConfig) Validate() error {
 		return err
 	}
 	return nil
+}
+
+func applyLinkDefaults(l *LinkConfig) {
+	if strings.TrimSpace(l.Topology) == "" {
+		l.Topology = TopologyReverse
+	}
+	if strings.TrimSpace(l.Transport) == "" {
+		l.Transport = TransportTLS
+	}
+	if l.ICMPPollInterval == 0 {
+		l.ICMPPollInterval = Duration(20 * time.Millisecond)
+	}
+	if l.ICMPMTU == 0 {
+		l.ICMPMTU = DefaultICMPMTU
+	}
+}
+
+func validateLink(l LinkConfig, isEdge bool) error {
+	topology := strings.ToLower(strings.TrimSpace(l.Topology))
+	if topology == "" {
+		topology = TopologyReverse
+	}
+	switch topology {
+	case TopologyReverse, TopologyDirect:
+	default:
+		return fmt.Errorf("link.topology: invalid value %q (must be %q or %q)", l.Topology, TopologyReverse, TopologyDirect)
+	}
+	transport := strings.ToLower(strings.TrimSpace(l.Transport))
+	if transport == "" {
+		transport = TransportTLS
+	}
+	switch transport {
+	case TransportTLS, TransportICMP:
+	default:
+		return fmt.Errorf("link.transport: invalid value %q (must be %q or %q)", l.Transport, TransportTLS, TransportICMP)
+	}
+	if l.ICMPPollInterval < 0 {
+		return errors.New("link.icmp_poll_interval must be positive")
+	}
+	if l.ICMPMTU != 0 && (l.ICMPMTU < 576 || l.ICMPMTU > 1400) {
+		return errors.New("link.icmp_mtu must be between 576 and 1400")
+	}
+	if isEdge && IsDirect(l.Topology) && strings.TrimSpace(l.PeerAddr) == "" {
+		return errors.New("link.peer_addr must not be empty in direct topology")
+	}
+	return nil
+}
+
+// IsDirect reports whether topology is the direct (Edge dials Exit) mode.
+func IsDirect(topology string) bool {
+	return strings.EqualFold(strings.TrimSpace(topology), TopologyDirect)
+}
+
+// IsICMP reports whether the underlay transport is encrypted ICMP.
+func IsICMP(transport string) bool {
+	return strings.EqualFold(strings.TrimSpace(transport), TransportICMP)
 }
 
 func validateMux(mux string) error {

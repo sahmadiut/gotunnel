@@ -56,6 +56,9 @@ func newInitEdgeCmd() *cobra.Command {
 		outPath       string
 		force         bool
 		installSvc    bool
+		topology      string
+		transportMode string
+		peerAddr      string
 	)
 
 	cmd := &cobra.Command{
@@ -94,6 +97,9 @@ func newInitEdgeCmd() *cobra.Command {
 				ForwardRanges:    forwardRanges,
 				ECHGenerator:     gtcrypto.RealECHGenerator{},
 				PublicIPDetector: detectPublicIP,
+				Topology:         topology,
+				Transport:        transportMode,
+				PeerAddr:         peerAddr,
 			})
 			if err != nil {
 				return err
@@ -157,6 +163,9 @@ func newInitEdgeCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&outPath, "out", "o", "", "output YAML file path (defaults to /etc/gotunnel/<instance>.yaml)")
 	cmd.Flags().BoolVar(&force, "force", false, "overwrite existing config, cert, or key files")
 	cmd.Flags().BoolVar(&installSvc, "install", false, "immediately install, enable, and start the systemd service")
+	cmd.Flags().StringVar(&topology, "topology", config.TopologyReverse, "tunnel topology (reverse|direct)")
+	cmd.Flags().StringVar(&transportMode, "transport", config.TransportTLS, "underlay transport (tls|icmp)")
+	cmd.Flags().StringVar(&peerAddr, "peer-addr", "", "Exit public host:port; required when --topology=direct")
 
 	return cmd
 }
@@ -201,18 +210,34 @@ func newInitExitCmd() *cobra.Command {
 			if resolvedOut == "" {
 				resolvedOut = config.InstanceConfigPath(config.DefaultConfigDir, instanceName)
 			}
-			if err := checkNoOverwrite(force, resolvedOut); err != nil {
+			outDir := filepath.Dir(resolvedOut)
+			certPath := config.InstanceCertPath(outDir, instanceName)
+			keyPath := config.InstanceKeyPath(outDir, instanceName)
+			overwrite := []string{resolvedOut}
+			if config.IsDirect(cfg.Link.Topology) {
+				overwrite = append(overwrite, certPath, keyPath)
+			}
+			if err := checkNoOverwrite(force, overwrite...); err != nil {
 				return err
 			}
 
 			cfg.Server.AdminSocket = config.InstanceAdminSocketPath(config.DefaultRunDir, instanceName)
 			cfg.Logging.File = config.InstanceLogPath(config.DefaultLogDir, instanceName)
+			if config.IsDirect(cfg.Link.Topology) {
+				cfg.TLS.CertFile = certPath
+				cfg.TLS.KeyFile = keyPath
+			}
 
-			outDir := filepath.Dir(resolvedOut)
 			if outDir != "" && outDir != "." {
 				if err := os.MkdirAll(outDir, 0o755); err != nil {
 					return fmt.Errorf("create output directory %q: %w", outDir, err)
 				}
+			}
+			if config.IsDirect(cfg.Link.Topology) {
+				if err := gtcrypto.GenerateSelfSignedCert(cfg.TLS.InnerSNI, certPath, keyPath); err != nil {
+					return fmt.Errorf("generate exit TLS certificate: %w", err)
+				}
+				_ = os.Chmod(keyPath, 0o600)
 			}
 			if err := config.WriteYAMLFile(resolvedOut, cfg); err != nil {
 				return err

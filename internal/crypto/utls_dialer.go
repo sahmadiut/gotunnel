@@ -60,6 +60,27 @@ func DialTLS(ctx context.Context, addr string, cfg DialConfig) (TLSConn, error) 
 		return nil, fmt.Errorf("tcp dial %s: %w", addr, err)
 	}
 
+	conn, err := HandshakeTLS(ctx, rawConn, cfg)
+	if err != nil {
+		_ = rawConn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// HandshakeTLS performs a TLS 1.3 + ECH client handshake over an already-connected stream.
+func HandshakeTLS(ctx context.Context, rawConn net.Conn, cfg DialConfig) (TLSConn, error) {
+	if rawConn == nil {
+		return nil, errors.New("raw connection must not be nil")
+	}
+	if strings.TrimSpace(cfg.InnerSNI) == "" {
+		return nil, errors.New("inner SNI must not be empty")
+	}
+	timeout := cfg.DialTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+
 	handshakeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -70,21 +91,10 @@ func DialTLS(ctx context.Context, addr string, cfg DialConfig) (TLSConn, error) 
 
 	switch engine {
 	case "stdlib":
-		conn, err := handshakeStdlib(handshakeCtx, rawConn, cfg)
-		if err != nil {
-			_ = rawConn.Close()
-			return nil, err
-		}
-		return conn, nil
+		return handshakeStdlib(handshakeCtx, rawConn, cfg)
 	case "utls":
-		conn, err := handshakeUTLS(handshakeCtx, rawConn, cfg)
-		if err != nil {
-			_ = rawConn.Close()
-			return nil, err
-		}
-		return conn, nil
+		return handshakeUTLS(handshakeCtx, rawConn, cfg)
 	default:
-		_ = rawConn.Close()
 		return nil, fmt.Errorf("unsupported TLS engine %q (must be utls or stdlib)", cfg.Engine)
 	}
 }
