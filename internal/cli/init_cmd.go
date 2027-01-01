@@ -164,7 +164,7 @@ func newInitEdgeCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&force, "force", false, "overwrite existing config, cert, or key files")
 	cmd.Flags().BoolVar(&installSvc, "install", false, "immediately install, enable, and start the systemd service")
 	cmd.Flags().StringVar(&topology, "topology", config.TopologyReverse, "tunnel topology (reverse|direct)")
-	cmd.Flags().StringVar(&transportMode, "transport", config.TransportTLS, "underlay transport (tls|icmp)")
+	cmd.Flags().StringVar(&transportMode, "transport", config.TransportTLS, "underlay transport (tls|icmp|https)")
 	cmd.Flags().StringVar(&peerAddr, "peer-addr", "", "Exit public host:port; required when --topology=direct")
 
 	return cmd

@@ -19,12 +19,15 @@ const (
 	TopologyReverse = "reverse"
 	TopologyDirect  = "direct"
 
-	TransportTLS  = "tls"
-	TransportICMP = "icmp"
+	TransportTLS   = "tls"
+	TransportICMP  = "icmp"
+	TransportHTTPS = "https"
 
 	DefaultMaxTotalListeners = 2048
 	DefaultICMPMTU           = 1200
 	DefaultICMPPoolSize      = 4
+	DefaultHTTPPath          = "/api/v1/session"
+	DefaultHTTPChunkSize     = 32 * 1024
 )
 
 // Duration wraps time.Duration for clean YAML and text marshaling/unmarshaling (e.g. "10s", "200ms").
@@ -89,6 +92,9 @@ type LinkConfig struct {
 	PeerAddr         string   `yaml:"peer_addr,omitempty"`
 	ICMPPollInterval Duration `yaml:"icmp_poll_interval,omitempty"`
 	ICMPMTU          int      `yaml:"icmp_mtu,omitempty"`
+	HTTPPath         string   `yaml:"http_path,omitempty"`
+	HTTPHost         string   `yaml:"http_host,omitempty"`
+	HTTPChunkSize    int      `yaml:"http_chunk_size,omitempty"`
 }
 
 // EdgeConfig represents the full YAML configuration for a GoTunnel Edge node.

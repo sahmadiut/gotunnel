@@ -500,6 +500,12 @@ func applyLinkDefaults(l *LinkConfig) {
 	if l.ICMPMTU == 0 {
 		l.ICMPMTU = DefaultICMPMTU
 	}
+	if strings.TrimSpace(l.HTTPPath) == "" {
+		l.HTTPPath = DefaultHTTPPath
+	}
+	if l.HTTPChunkSize == 0 {
+		l.HTTPChunkSize = DefaultHTTPChunkSize
+	}
 }
 
 func validateLink(l LinkConfig, isEdge bool) error {
@@ -517,9 +523,12 @@ func validateLink(l LinkConfig, isEdge bool) error {
 		transport = TransportTLS
 	}
 	switch transport {
-	case TransportTLS, TransportICMP:
+	case TransportTLS, TransportICMP, TransportHTTPS:
 	default:
-		return fmt.Errorf("link.transport: invalid value %q (must be %q or %q)", l.Transport, TransportTLS, TransportICMP)
+		return fmt.Errorf("link.transport: invalid value %q (must be %q, %q, or %q)", l.Transport, TransportTLS, TransportICMP, TransportHTTPS)
+	}
+	if l.HTTPChunkSize != 0 && (l.HTTPChunkSize < 1024 || l.HTTPChunkSize > 256*1024) {
+		return errors.New("link.http_chunk_size must be between 1024 and 262144")
 	}
 	if l.ICMPPollInterval < 0 {
 		return errors.New("link.icmp_poll_interval must be positive")
@@ -541,6 +550,11 @@ func IsDirect(topology string) bool {
 // IsICMP reports whether the underlay transport is encrypted ICMP.
 func IsICMP(transport string) bool {
 	return strings.EqualFold(strings.TrimSpace(transport), TransportICMP)
+}
+
+// IsHTTPS reports whether the underlay transport is HTTPS/HTTP for direct or CDN paths.
+func IsHTTPS(transport string) bool {
+	return strings.EqualFold(strings.TrimSpace(transport), TransportHTTPS)
 }
 
 func validateMux(mux string) error {

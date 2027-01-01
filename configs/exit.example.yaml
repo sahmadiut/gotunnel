@@ -7,7 +7,9 @@ mode: exit
 # Must match the Edge token/config. ICMP requires root or CAP_NET_RAW.
 link:
   topology: reverse   # reverse | direct
-  transport: tls      # tls | icmp
+  transport: tls      # tls | icmp | https
+  # http_path: "/api/v1/session"   # used when transport=https
+  # http_host: "cdn.example.com"   # optional Host header for CDN
   icmp_poll_interval: "20ms"
   icmp_mtu: 1200
 

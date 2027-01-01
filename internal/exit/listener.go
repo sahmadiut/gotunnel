@@ -16,12 +16,13 @@ import (
 )
 
 type exitTunnelListener struct {
-	client *Client
-	tlsCfg *tls.Config
-	nonce  *gtcrypto.NonceCache
-	tcpLn  net.Listener
-	icmpLn *link.ICMPListener
-	seq    atomic.Uint64
+	client  *Client
+	tlsCfg  *tls.Config
+	nonce   *gtcrypto.NonceCache
+	tcpLn   net.Listener
+	icmpLn  *link.ICMPListener
+	httpsLn *link.HTTPSListener
+	seq     atomic.Uint64
 }
 
 func buildExitTLSConfig(tcfg config.ExitTLSConfig) (*tls.Config, error) {
@@ -60,6 +61,17 @@ func (c *Client) startDirectListener(ctx context.Context) error {
 			return err
 		}
 		ln.icmpLn = icmpLn
+	} else if config.IsHTTPS(c.cfg.Link.Transport) {
+		httpsLn, err := link.ListenHTTPS(c.cfg.Listen.TunnelAddr, link.HTTPSOptions{
+			Secret:    []byte(c.cfg.Auth.Secret),
+			Path:      c.cfg.Link.HTTPPath,
+			ChunkSize: c.cfg.Link.HTTPChunkSize,
+			TLSConfig: link.HTTPSOriginTLSConfig(tlsCfg.Certificates),
+		})
+		if err != nil {
+			return err
+		}
+		ln.httpsLn = httpsLn
 	} else {
 		tcpLn, err := transport.NewListenConfig(transport.SocketOptions{
 			TCPUserTimeout:    c.cfg.Resilience.TCPUserTimeout.Std(),
@@ -89,6 +101,8 @@ func (ln *exitTunnelListener) serve(ctx context.Context) {
 		)
 		if ln.icmpLn != nil {
 			raw, err = ln.icmpLn.Accept()
+		} else if ln.httpsLn != nil {
+			raw, err = ln.httpsLn.Accept()
 		} else {
 			raw, err = ln.tcpLn.Accept()
 		}
@@ -164,6 +178,9 @@ func (ln *exitTunnelListener) Close() error {
 	}
 	if ln.icmpLn != nil {
 		return ln.icmpLn.Close()
+	}
+	if ln.httpsLn != nil {
+		return ln.httpsLn.Close()
 	}
 	if ln.tcpLn != nil {
 		return ln.tcpLn.Close()

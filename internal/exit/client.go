@@ -519,6 +519,24 @@ func (c *Client) dialSlot(ctx context.Context, _ int, role byte) (mux.MuxSession
 			_ = raw.Close()
 			return nil, err
 		}
+	} else if config.IsHTTPS(c.cfg.Link.Transport) {
+		raw, dialErr := link.DialHTTPS(ctx, c.cfg.Server.Addr, link.HTTPSOptions{
+			Secret:             []byte(c.cfg.Auth.Secret),
+			Path:               c.cfg.Link.HTTPPath,
+			Host:               c.cfg.Link.HTTPHost,
+			ChunkSize:          c.cfg.Link.HTTPChunkSize,
+			InsecureSkipVerify: c.cfg.TLS.InsecureSkipVerify,
+			Fingerprint:        c.cfg.TLS.Fingerprint,
+			Timeout:            c.cfg.Pool.DialTimeout.Std(),
+		})
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		tlsConn, err = gtcrypto.HandshakeTLS(ctx, raw, dialCfg)
+		if err != nil {
+			_ = raw.Close()
+			return nil, err
+		}
 	} else {
 		tlsConn, err = gtcrypto.DialTLS(ctx, c.cfg.Server.Addr, dialCfg)
 		if err != nil {

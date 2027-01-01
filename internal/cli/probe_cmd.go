@@ -20,7 +20,7 @@ func newProbeCmd() *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "probe",
-		Short: "Test which tunnel underlays can reach a server (TCP, TLS, ICMP)",
+		Short: "Test which tunnel underlays can reach a server (TCP, TLS, HTTPS, ICMP)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			host = strings.TrimSpace(host)
 			if host == "" {
@@ -39,6 +39,9 @@ func newProbeCmd() *cobra.Command {
 			tlsOK, tlsDetail := probeTLS(tcpAddr, timeout)
 			fmt.Fprintf(out, "TLS  %s: %s\n", tcpAddr, tlsDetail)
 
+			httpsOK, httpsDetail := probeHTTPS(host, port, timeout)
+			fmt.Fprintf(out, "HTTPS %s: %s\n", tcpAddr, httpsDetail)
+
 			icmpOK, icmpDetail := probeICMP(host, timeout)
 			fmt.Fprintf(out, "ICMP %s: %s\n", host, icmpDetail)
 
@@ -46,12 +49,14 @@ func newProbeCmd() *cobra.Command {
 			switch {
 			case tlsOK:
 				fmt.Fprintln(out, "Recommendation: keep transport=tls (current reverse TLS+ECH).")
+			case httpsOK:
+				fmt.Fprintln(out, "Recommendation: HTTPS works; try transport=https for direct or CDN paths.")
 			case tcpOK:
 				fmt.Fprintln(out, "Recommendation: TCP is open but TLS handshake failed; try another port or fingerprint.")
 			case icmpOK:
 				fmt.Fprintln(out, "Recommendation: TCP is blocked; try transport=icmp (encrypted ICMP fallback).")
 			default:
-				fmt.Fprintln(out, "Recommendation: neither TCP nor ICMP reached the host; check routing, firewall, and topology (direct vs reverse).")
+				fmt.Fprintln(out, "Recommendation: neither TCP, HTTPS, nor ICMP reached the host; check routing, firewall, CDN, and topology (direct vs reverse).")
 			}
 			return nil
 		},
@@ -85,6 +90,14 @@ func probeTLS(addr string, timeout time.Duration) (bool, string) {
 	}
 	_ = conn.Close()
 	return true, fmt.Sprintf("handshake ok (%s)", time.Since(start).Truncate(time.Millisecond))
+}
+
+func probeHTTPS(host, port string, timeout time.Duration) (bool, string) {
+	start := time.Now()
+	if err := link.ProbeHTTPS(host, port, timeout); err != nil {
+		return false, "request failed: " + err.Error()
+	}
+	return true, fmt.Sprintf("response ok (%s)", time.Since(start).Truncate(time.Millisecond))
 }
 
 func probeICMP(host string, timeout time.Duration) (bool, string) {
