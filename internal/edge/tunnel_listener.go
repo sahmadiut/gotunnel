@@ -39,6 +39,7 @@ type TunnelListener struct {
 
 	ln         net.Listener
 	icmpLn     *link.ICMPListener
+	httpsLn    *link.HTTPSListener
 	boundAddr  net.Addr
 	connSeq    atomic.Uint64
 	wg         sync.WaitGroup
@@ -137,11 +138,27 @@ func (t *TunnelListener) DecoyRouter() *transport.DecoyRouter {
 func (t *TunnelListener) Listening() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.ln != nil || t.icmpLn != nil
+	return t.ln != nil || t.icmpLn != nil || t.httpsLn != nil
 }
 
-// Listen binds the Edge tunnel TCP or ICMP listener.
+// Listen binds the Edge tunnel TCP, ICMP, or HTTPS listener.
 func (t *TunnelListener) Listen(ctx context.Context) (net.Addr, error) {
+	if config.IsHTTPS(t.cfg.Link.Transport) {
+		httpsLn, err := link.ListenHTTPS(t.cfg.Listen.TunnelAddr, link.HTTPSOptions{
+			Secret:    []byte(t.cfg.Auth.Secret),
+			Path:      t.cfg.Link.HTTPPath,
+			ChunkSize: t.cfg.Link.HTTPChunkSize,
+			TLSConfig: link.HTTPSOriginTLSConfig(t.tlsCfg.Certificates),
+		})
+		if err != nil {
+			return nil, err
+		}
+		t.mu.Lock()
+		t.httpsLn = httpsLn
+		t.boundAddr = httpsLn.Addr()
+		t.mu.Unlock()
+		return httpsLn.Addr(), nil
+	}
 	if config.IsICMP(t.cfg.Link.Transport) {
 		icmpLn, err := link.ListenICMP([]byte(t.cfg.Auth.Secret), t.cfg.Link.ICMPMTU)
 		if err != nil {
@@ -187,11 +204,12 @@ func (t *TunnelListener) Serve(ctx context.Context) error {
 	t.mu.Lock()
 	ln := t.ln
 	icmpLn := t.icmpLn
+	httpsLn := t.httpsLn
 	connCtx, connCancel := context.WithCancel(context.Background())
 	t.connCancel = connCancel
 	t.mu.Unlock()
 
-	if ln == nil && icmpLn == nil {
+	if ln == nil && icmpLn == nil && httpsLn == nil {
 		if _, err := t.Listen(ctx); err != nil {
 			connCancel()
 			return err
@@ -199,6 +217,7 @@ func (t *TunnelListener) Serve(ctx context.Context) error {
 		t.mu.Lock()
 		ln = t.ln
 		icmpLn = t.icmpLn
+		httpsLn = t.httpsLn
 		t.mu.Unlock()
 	}
 
@@ -209,6 +228,9 @@ func (t *TunnelListener) Serve(ctx context.Context) error {
 
 	if icmpLn != nil {
 		return t.serveICMP(ctx, connCtx, icmpLn)
+	}
+	if httpsLn != nil {
+		return t.serveHTTPS(ctx, connCtx, httpsLn)
 	}
 
 	for {
@@ -235,6 +257,33 @@ func (t *TunnelListener) Serve(ctx context.Context) error {
 		go func(c net.Conn) {
 			defer t.wg.Done()
 			t.handleConn(connCtx, c)
+		}(rawConn)
+	}
+}
+
+func (t *TunnelListener) serveHTTPS(ctx context.Context, connCtx context.Context, httpsLn *link.HTTPSListener) error {
+	for {
+		rawConn, err := httpsLn.Accept()
+		if err != nil {
+			if ctx.Err() != nil || t.isClosed() {
+				return nil
+			}
+			t.logger.Debug("https tunnel accept error", "err", err)
+			continue
+		}
+		if t.unauthSem != nil {
+			select {
+			case t.unauthSem <- struct{}{}:
+			default:
+				t.RejectedUnauth.Add(1)
+				_ = rawConn.Close()
+				continue
+			}
+		}
+		t.wg.Add(1)
+		go func(c net.Conn) {
+			defer t.wg.Done()
+			t.handleAccepted(connCtx, c, false)
 		}(rawConn)
 	}
 }
@@ -272,9 +321,13 @@ func (t *TunnelListener) Close() error {
 	t.closed = true
 	ln := t.ln
 	icmpLn := t.icmpLn
+	httpsLn := t.httpsLn
 	t.mu.Unlock()
 	if icmpLn != nil {
 		return icmpLn.Close()
+	}
+	if httpsLn != nil {
+		return httpsLn.Close()
 	}
 	if ln != nil {
 		return ln.Close()

@@ -7,7 +7,9 @@ mode: edge
 # reverse+tls is the default. Use icmp when TCP is blocked; use direct when Edge must dial Exit.
 link:
   topology: reverse   # reverse | direct
-  transport: tls      # tls | icmp
+  transport: tls      # tls | icmp | https
+  # http_path: "/api/v1/session"   # used when transport=https
+  # http_host: "cdn.example.com"   # optional Host header for CDN
   # peer_addr: "exit.example.com:2087"  # required for topology=direct
   icmp_poll_interval: "20ms"
   icmp_mtu: 1200

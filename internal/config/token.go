@@ -121,7 +121,7 @@ func validateTokenPayload(p TokenPayload) error {
 	}
 	if p.Transport != "" {
 		switch strings.ToLower(strings.TrimSpace(p.Transport)) {
-		case TransportTLS, TransportICMP:
+		case TransportTLS, TransportICMP, TransportHTTPS:
 		default:
 			return fmt.Errorf("token has invalid transport %q", p.Transport)
 		}

@@ -192,6 +192,17 @@ func (d *DirectDialer) dialRaw(ctx context.Context) (net.Conn, error) {
 			Timeout:      d.cfg.Pool.DialTimeout.Std(),
 		})
 	}
+	if config.IsHTTPS(d.cfg.Link.Transport) {
+		return link.DialHTTPS(ctx, d.cfg.Link.PeerAddr, link.HTTPSOptions{
+			Secret:             []byte(d.cfg.Auth.Secret),
+			Path:               d.cfg.Link.HTTPPath,
+			Host:               d.cfg.Link.HTTPHost,
+			ChunkSize:          d.cfg.Link.HTTPChunkSize,
+			InsecureSkipVerify: d.cfg.TLS.InsecureSkipVerify,
+			Fingerprint:        d.cfg.TLS.Fingerprint,
+			Timeout:            d.cfg.Pool.DialTimeout.Std(),
+		})
+	}
 	timeout := d.cfg.Pool.DialTimeout.Std()
 	if timeout <= 0 {
 		timeout = 10 * time.Second

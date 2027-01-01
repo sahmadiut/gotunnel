@@ -51,7 +51,7 @@ If a sibling `checksums.txt` exists in the same directory as the archive, `insta
 - **Multiplexed Pool & Zero-Alloc Relay**: Uses `smux` v2 (8 MiB receive window, 1 MiB per-stream window, 32 KiB max frame size) over a supervised, staggered-dial multi-connection pool with 32 KiB `sync.Pool` bidirectional relay buffers, clean TCP half-close propagation with idle timeout, and a 6-byte binary stream header.
 - **First-Class Port Ranges & PROXY Protocol v2**: Single ports, contiguous 1:1 ranges, shifted ranges, many-to-one fan-in, `exclude_ports`, Exit-side `target_overrides`, and optional PROXY protocol v2 headers.
 - **Anti-DPI & Self-Healing Resilience**: Two-stage per-session liveness (`Suspect`/`Dead`), randomized control heartbeats with random padding, graceful background connection rotation, event-driven zero-polling `GraceQueue` on Edge, per-slot Exponential Backoff + Full Jitter with 5s Healthy Reset on Exit, anti-abuse connection caps (`limits`), graceful `Drain` on `SIGTERM`/`SIGINT`, and local Unix socket observability (`gotunnel status`).
-- **Alternate Link Modes for Restricted Networks**: Keep the default reverse TLS+ECH path, or switch `link.transport: icmp` (ChaCha20-Poly1305 + reliable stream + inner TLS) when TCP is blocked. `link.topology: direct` makes Edge dial a listening Exit when inbound connections to Edge cannot land. Use `gotunnel probe --host <server>` to compare TCP, TLS, and ICMP reachability on each machine. UDP underlays are intentionally omitted.
+- **Alternate Link Modes for Restricted Networks**: Keep the default reverse TLS+ECH path, or switch `link.transport: icmp` (ChaCha20-Poly1305 + reliable stream + inner TLS) when TCP is blocked. `link.transport: https` carries the same inner TLS session inside ordinary HTTPS so Exit can connect directly or through a CDN. `link.topology: direct` makes Edge dial a listening Exit when inbound connections to Edge cannot land. Use `gotunnel probe --host <server>` to compare TCP, TLS, HTTPS, and ICMP reachability on each machine. UDP underlays are intentionally omitted.
 
 ## Restricted-Network Modes
 
@@ -60,7 +60,7 @@ Default deployments stay on **reverse + TLS**: Exit dials Edge over TCP/443-styl
 When a path is filtered, test each server, then change one YAML knob at a time:
 
 ```bash
-# Compare TCP connect, TLS handshake, and ICMP echo to a candidate server
+# Compare TCP connect, TLS handshake, HTTPS, and ICMP echo to a candidate server
 gotunnel probe --host edge.example.com --port 2087
 ```
 
@@ -69,6 +69,17 @@ gotunnel probe --host edge.example.com --port 2087
 link:
   topology: reverse
   transport: icmp
+```
+
+```yaml
+# HTTPS underlay: works when Exit dials Edge directly or through a CDN.
+# Keep the default reverse+tls path unless you need HTTPS/CDN.
+link:
+  topology: reverse
+  transport: https
+  http_path: "/api/v1/session"
+# Exit server.addr can be the Edge host or the CDN hostname:
+#   addr: "cdn.example.com:443"
 ```
 
 ```yaml
@@ -84,10 +95,11 @@ Initialize matching nodes with the same flags:
 
 ```bash
 sudo gotunnel init edge --tunnel-port 2087 --transport icmp
+sudo gotunnel init edge --tunnel-port 443 --transport https
 sudo gotunnel init edge --tunnel-port 2087 --topology direct --peer-addr exit.example.com:2087
 ```
 
-ICMP carries an encrypted reliable stream, then the existing TLS 1.3 + ECH + EKM-HMAC session. Throughput is lower than TCP, so keep ICMP as a fallback. Direct mode is useful when the public listener must sit on Exit and Edge can only dial out.
+ICMP carries an encrypted reliable stream, then the existing TLS 1.3 + ECH + EKM-HMAC session. Throughput is lower than TCP, so keep ICMP as a fallback. HTTPS uses a normal TLS handshake plus split HTTP streams (GET downlink, sequenced POST uplink) so the same mode works directly and through a CDN that buffers request bodies. Direct mode is useful when the public listener must sit on Exit and Edge can only dial out.
 
 ## Quickstart
 

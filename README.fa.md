@@ -51,7 +51,7 @@ LOCAL_FILE=/path/to/gotunnel_v0.1.0_linux_amd64.tar.gz INSTALL_DIR=$HOME/.local/
 - **استخر چنداتصالی و مالتی‌پلکسر پرسرعت**: استفاده از `smux` نسخه ۲ (بافر دریافت ۸ مگابایت، بافر هر استریم ۱ مگابایت، حداکثر اندازه فریم ۳۲ کیلوبایت) روی استخر اتصال‌های پایدار با شماره‌گیری پلکانی، بافرهای ۳۲ کیلوبایتی `sync.Pool`، پشتیبانی کامل از نیمه‌بسته شدن TCP (`CloseWrite`) همراه با مهلت بیکاری، و سرآیند دودویی ۶ بایتی.
 - **پشتیبانی بومی از بازه پورت و PROXY Protocol v2**: فوروارد تک‌پورت، بازه یک‌به‌یک، بازه با نگاشت متفاوت (shifted)، تجمیع چندپورت به یک پورت (fan-in)، استثنا کردن پورت‌ها (`exclude_ports`)، بازنویسی مقصد در سمت Exit (`target_overrides`) و سرآیند PROXY Protocol v2.
 - **تاب‌آوری خودترمیم‌شونده و ضد-DPI**: تشخیص زنده بودن دو مرحله‌ای (`Suspect`/`Dead`)، ضربان کنترل با بازه تصادفی و padding متغیر، چرخش آرام و خودکار اتصال‌های استخر، صف رویدادمحور `GraceQueue` در سمت Edge، بازاتصال نمایی با جیتر کامل و ریست ۵ثانیه‌ای در سمت Exit، سقف‌های محافظتی در برابر سوءاستفاده (`limits`)، تخلیه ایمن (`Drain`) هنگام دریافت `SIGTERM`/`SIGINT` و پایش لحظه‌ای از طریق سوکت محلی (`gotunnel status`).
-- **حالت‌های جایگزین برای شبکه محدود**: مسیر پیش‌فرض همچنان ریورس TLS+ECH است. اگر TCP مسدود شد می‌توان `link.transport: icmp` را فعال کرد (رمزنگاری ChaCha20-Poly1305، استریم قابل‌اطمینان، سپس همان TLS داخلی). با `link.topology: direct` گره Edge به Exit گوش‌دهنده وصل می‌شود. دستور `gotunnel probe --host <server>` روی هر سرور TCP و TLS و ICMP را جداگانه امتحان می‌کند. حمل‌ونقل UDP عمداً اضافه نشده است.
+- **حالت‌های جایگزین برای شبکه محدود**: مسیر پیش‌فرض همچنان ریورس TLS+ECH است. اگر TCP مسدود شد می‌توان `link.transport: icmp` را فعال کرد (رمزنگاری ChaCha20-Poly1305، استریم قابل‌اطمینان، سپس همان TLS داخلی). با `link.transport: https` همان نشست داخلی داخل HTTPS معمولی حمل می‌شود تا Exit هم مستقیم و هم از پشت CDN وصل شود. با `link.topology: direct` گره Edge به Exit گوش‌دهنده وصل می‌شود. دستور `gotunnel probe --host <server>` روی هر سرور TCP و TLS و HTTPS و ICMP را جداگانه امتحان می‌کند. حمل‌ونقل UDP عمداً اضافه نشده است.
 
 ## حالت‌های شبکه محدود
 
@@ -60,7 +60,7 @@ LOCAL_FILE=/path/to/gotunnel_v0.1.0_linux_amd64.tar.gz INSTALL_DIR=$HOME/.local/
 اگر مسیر فیلتر شد، روی هر سرور جداگانه تست کنید و فقط یک تنظیم را عوض کنید:
 
 ```bash
-# مقایسه اتصال TCP، دست‌تکانی TLS و اکوی ICMP تا سرور هدف
+# مقایسه اتصال TCP، دست‌تکانی TLS، HTTPS و اکوی ICMP تا سرور هدف
 gotunnel probe --host edge.example.com --port 2087
 ```
 
@@ -69,6 +69,17 @@ gotunnel probe --host edge.example.com --port 2087
 link:
   topology: reverse
   transport: icmp
+```
+
+```yaml
+# زیرساخت HTTPS: هم اتصال مستقیم و هم عبور از CDN
+# مسیر پیش‌فرض reverse+tls را عوض نکنید مگر اینکه HTTPS/CDN لازم باشد.
+link:
+  topology: reverse
+  transport: https
+  http_path: "/api/v1/session"
+# در Exit می‌توان server.addr را روی دامنه CDN گذاشت:
+#   addr: "cdn.example.com:443"
 ```
 
 ```yaml
@@ -84,10 +95,11 @@ link:
 
 ```bash
 sudo gotunnel init edge --tunnel-port 2087 --transport icmp
+sudo gotunnel init edge --tunnel-port 443 --transport https
 sudo gotunnel init edge --tunnel-port 2087 --topology direct --peer-addr exit.example.com:2087
 ```
 
-ICMP ابتدا یک استریم رمزشده و قابل‌اطمینان می‌سازد و بعد همان نشست TLS 1.3 + ECH + EKM-HMAC اجرا می‌شود. پهنای‌باند ICMP کمتر از TCP است و باید به‌عنوان مسیر پشتیبان استفاده شود. حالت مستقیم وقتی مفید است که شنونده عمومی باید روی Exit باشد و Edge فقط بتواند خروجی بگیرد.
+ICMP ابتدا یک استریم رمزشده و قابل‌اطمینان می‌سازد و بعد همان نشست TLS 1.3 + ECH + EKM-HMAC اجرا می‌شود. پهنای‌باند ICMP کمتر از TCP است و باید به‌عنوان مسیر پشتیبان استفاده شود. HTTPS از دست‌تکانی TLS معمولی به‌همراه استریم‌های جدا HTTP استفاده می‌کند (GET برای دریافت، POST ترتیبی برای ارسال) تا همان حالت هم مستقیم و هم پشت CDN کار کند. حالت مستقیم وقتی مفید است که شنونده عمومی باید روی Exit باشد و Edge فقط بتواند خروجی بگیرد.
 
 ## راه‌اندازی سریع
 
