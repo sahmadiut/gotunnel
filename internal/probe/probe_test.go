@@ -54,6 +54,9 @@ func TestTwoSidedProbe_LightAndHeavy(t *testing.T) {
 		if len(rep.Heavy) == 0 {
 			t.Fatalf("%s expected heavy results", rep.Role)
 		}
+		if !resultOK(rep.Heavy, "HTTPS-heavy") {
+			t.Fatalf("%s HTTPS-heavy failed: %+v", rep.Role, rep.Heavy)
+		}
 	}
 	if edge.Inbound() == 0 || exit.Inbound() == 0 {
 		t.Fatalf("expected inbound probe sessions, edge=%d exit=%d", edge.Inbound(), exit.Inbound())

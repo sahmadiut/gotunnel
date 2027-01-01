@@ -338,7 +338,7 @@ func TestCLI_ProbeKeepsOneShotAndAddsEdgeExit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("probe --help failed: %v", err)
 	}
-	for _, want := range []string{"--host", "edge", "exit"} {
+	for _, want := range []string{"--host", "--url", "edge", "exit"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("probe help missing %q:\n%s", want, out)
 		}
@@ -348,8 +348,10 @@ func TestCLI_ProbeKeepsOneShotAndAddsEdgeExit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("probe edge --help failed: %v", err)
 	}
-	if !strings.Contains(edgeHelp, "--peer") {
-		t.Fatalf("probe edge help missing --peer:\n%s", edgeHelp)
+	for _, want := range []string{"--peer", "--https-url"} {
+		if !strings.Contains(edgeHelp, want) {
+			t.Fatalf("probe edge help missing %q:\n%s", want, edgeHelp)
+		}
 	}
 
 	if _, err := runCLI(t, "probe", "exit"); err == nil {

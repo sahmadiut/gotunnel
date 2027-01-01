@@ -167,15 +167,29 @@ func (s *Server) handlePlainOrBinary(conn net.Conn) {
 }
 
 func (s *Server) serveHTTPConn(conn net.Conn) {
-	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
-	br := bufio.NewReader(conn)
-	req, err := http.ReadRequest(br)
-	if err != nil {
-		return
+	_ = conn.SetDeadline(time.Time{})
+	closed := make(chan struct{})
+	var closeOnce sync.Once
+	wrapped := &closeNotifyConn{
+		Conn: conn,
+		onClose: func() {
+			closeOnce.Do(func() { close(closed) })
+		},
 	}
-	rec := newResponseWriter(conn)
-	probeMux().ServeHTTP(rec, req)
-	_ = rec.flush()
+	ln := newOneConnListener(wrapped)
+	server := &http.Server{
+		Handler:           probeMux(),
+		ReadHeaderTimeout: 15 * time.Second,
+		ReadTimeout:       45 * time.Second,
+		WriteTimeout:      45 * time.Second,
+		IdleTimeout:       2 * time.Second,
+	}
+	go func() {
+		_ = server.Serve(ln)
+	}()
+	<-closed
+	_ = ln.Close()
+	_ = server.Close()
 }
 
 func probeMux() http.Handler {
@@ -331,44 +345,46 @@ type bufConn struct {
 
 func (c *bufConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
-type responseWriter struct {
-	conn        net.Conn
-	header      http.Header
-	status      int
-	wroteHeader bool
+type closeNotifyConn struct {
+	net.Conn
+	once    sync.Once
+	onClose func()
 }
 
-func newResponseWriter(conn net.Conn) *responseWriter {
-	return &responseWriter{conn: conn, header: make(http.Header), status: http.StatusOK}
+func (c *closeNotifyConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() {
+		if c.onClose != nil {
+			c.onClose()
+		}
+	})
+	return err
 }
 
-func (w *responseWriter) Header() http.Header { return w.header }
-
-func (w *responseWriter) WriteHeader(status int) {
-	if w.wroteHeader {
-		return
-	}
-	w.status = status
-	w.wroteHeader = true
-	if w.header.Get("Content-Type") == "" {
-		w.header.Set("Content-Type", "text/plain")
-	}
-	w.header.Set("Connection", "close")
-	_, _ = fmt.Fprintf(w.conn, "HTTP/1.1 %d %s\r\n", w.status, http.StatusText(w.status))
-	_ = w.header.Write(w.conn)
-	_, _ = io.WriteString(w.conn, "\r\n")
+type oneConnListener struct {
+	conn net.Conn
+	addr net.Addr
+	done chan struct{}
+	once sync.Once
 }
 
-func (w *responseWriter) Write(p []byte) (int, error) {
-	if !w.wroteHeader {
-		w.WriteHeader(http.StatusOK)
-	}
-	return w.conn.Write(p)
+func newOneConnListener(conn net.Conn) *oneConnListener {
+	return &oneConnListener{conn: conn, addr: conn.LocalAddr(), done: make(chan struct{})}
 }
 
-func (w *responseWriter) flush() error {
-	if !w.wroteHeader {
-		w.WriteHeader(w.status)
+func (l *oneConnListener) Accept() (net.Conn, error) {
+	if l.conn != nil {
+		c := l.conn
+		l.conn = nil
+		return c, nil
 	}
+	<-l.done
+	return nil, net.ErrClosed
+}
+
+func (l *oneConnListener) Close() error {
+	l.once.Do(func() { close(l.done) })
 	return nil
 }
+
+func (l *oneConnListener) Addr() net.Addr { return l.addr }

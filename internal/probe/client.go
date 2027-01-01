@@ -34,6 +34,11 @@ type Report struct {
 
 // RunClient waits for the peer probe listener, then runs light and heavy tests.
 func RunClient(ctx context.Context, role, peer, port, peerPort string, wait, heavy time.Duration) (Report, error) {
+	return RunClientHTTPS(ctx, role, peer, port, peerPort, "", wait, heavy)
+}
+
+// RunClientHTTPS is the two-sided probe. httpsURL may be a normal HTTPS or CDN URL.
+func RunClientHTTPS(ctx context.Context, role, peer, port, peerPort, httpsURL string, wait, heavy time.Duration) (Report, error) {
 	if peerPort == "" {
 		peerPort = port
 	}
@@ -43,7 +48,24 @@ func RunClient(ctx context.Context, role, peer, port, peerPort string, wait, hea
 	if heavy <= 0 {
 		heavy = DefaultHeavyDuration
 	}
+	if parsed, err := ParseTarget(peer, peerPort); err == nil {
+		peer = parsed.Host
+		if parsed.IsURL && peerPort == port {
+			peerPort = parsed.Port
+		}
+		if httpsURL == "" && parsed.IsURL {
+			httpsURL = parsed.Raw
+		}
+	}
+	httpsBase := probeHTTPSBase(httpsURL, peer, peerPort)
+	httpsName := peer
+	if parsed, err := ParseTarget(httpsBase, peerPort); err == nil && parsed.Host != "" {
+		httpsName = parsed.Host
+	}
 	rep := Report{Role: role, Peer: net.JoinHostPort(peer, peerPort)}
+	if httpsURL != "" {
+		rep.Peer = httpsBase
+	}
 	deadline := time.Now().Add(wait)
 
 	tcpOK := false
@@ -65,7 +87,11 @@ func RunClient(ctx context.Context, role, peer, port, peerPort string, wait, hea
 	}
 
 	rep.Light = append(rep.Light, probeTLSLight(peer, peerPort))
-	rep.Light = append(rep.Light, probeHTTPSLight(peer, peerPort))
+	rep.Light = append(rep.Light, probeHTTPSLightURL(httpsBase, httpsName))
+	if httpsURL != "" {
+		rep.Light = append(rep.Light, ProbeHTTPSURL(httpsURL, 8*time.Second))
+		rep.Light[len(rep.Light)-1].Name = "HTTPS-URL"
+	}
 	rep.Light = append(rep.Light, probeICMPLight(peer))
 
 	if tcpOK {
@@ -75,7 +101,7 @@ func RunClient(ctx context.Context, role, peer, port, peerPort string, wait, hea
 		rep.Heavy = append(rep.Heavy, probeTLSHeavy(peer, peerPort, heavy))
 	}
 	if resultOK(rep.Light, "HTTPS") {
-		rep.Heavy = append(rep.Heavy, probeHTTPSHeavy(peer, peerPort, heavy))
+		rep.Heavy = append(rep.Heavy, probeHTTPSHeavyURL(httpsBase, httpsName, heavy))
 	}
 	if resultOK(rep.Light, "ICMP") {
 		rep.Heavy = append(rep.Heavy, probeICMPHeavy(ctx, peer, heavy))
@@ -97,7 +123,7 @@ func recommend(rep Report) string {
 	switch {
 	case resultOK(rep.Light, "TLS"):
 		return "tls"
-	case resultOK(rep.Light, "HTTPS"):
+	case resultOK(rep.Light, "HTTPS") || resultOK(rep.Light, "HTTPS-URL"):
 		return "https"
 	case resultOK(rep.Light, "ICMP"):
 		return "icmp"
@@ -135,9 +161,13 @@ func probeTLSLight(host, port string) Result {
 }
 
 func probeHTTPSLight(host, port string) Result {
+	return probeHTTPSLightURL("https://"+net.JoinHostPort(host, port), host)
+}
+
+func probeHTTPSLightURL(base, serverName string) Result {
 	start := time.Now()
-	client := httpsClient(lightTimeout)
-	url := "https://" + net.JoinHostPort(host, port) + "/probe/health"
+	client := httpsClient(lightTimeout, serverName)
+	url := strings.TrimRight(base, "/") + "/probe/health"
 	resp, err := client.Get(url)
 	if err != nil {
 		return Result{Name: "HTTPS", Detail: err.Error()}
@@ -182,10 +212,14 @@ func probeTLSHeavy(host, port string, dur time.Duration) Result {
 }
 
 func probeHTTPSHeavy(host, port string, dur time.Duration) Result {
-	client := httpsClient(dur + 10*time.Second)
-	payload := bytes.Repeat([]byte("g"), 256*1024)
+	return probeHTTPSHeavyURL("https://"+net.JoinHostPort(host, port), host, dur)
+}
+
+func probeHTTPSHeavyURL(base, serverName string, dur time.Duration) Result {
+	client := httpsClient(dur+15*time.Second, serverName)
+	payload := bytes.Repeat([]byte("g"), 64*1024)
 	start := time.Now()
-	base := "https://" + net.JoinHostPort(host, port) + "/probe/bulk"
+	base = strings.TrimRight(base, "/") + "/probe/bulk"
 	resp, err := client.Post(base, "application/octet-stream", bytes.NewReader(payload))
 	if err != nil {
 		return Result{Name: "HTTPS-heavy", Detail: err.Error()}
@@ -297,14 +331,18 @@ func bulkBinary(host, port string, useTLS bool, dur time.Duration) (int64, time.
 	return n, elapsed, nil
 }
 
-func httpsClient(timeout time.Duration) *http.Client {
+func httpsClient(timeout time.Duration, serverName string) *http.Client {
 	if timeout <= 0 {
 		timeout = 12 * time.Second
 	}
 	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
-			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12},
+			TLSClientConfig: &tls.Config{
+				InsecureSkipVerify: true,
+				MinVersion:         tls.VersionTLS12,
+				ServerName:         serverName,
+			},
 			ForceAttemptHTTP2: false,
 			DisableKeepAlives: true,
 		},
@@ -323,7 +361,7 @@ func FormatReport(rep Report, inbound uint64, icmpReady bool) string {
 	}
 	fmt.Fprintln(&b, "Light:")
 	for _, r := range rep.Light {
-		fmt.Fprintf(&b, "  %-6s %s\n", r.Name+":", formatResult(r))
+		fmt.Fprintf(&b, "  %-10s %s\n", r.Name+":", formatResult(r))
 	}
 	fmt.Fprintln(&b, "Heavy:")
 	if len(rep.Heavy) == 0 {
