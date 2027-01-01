@@ -35,3 +35,42 @@ jobs:
 
       - name: Build static binary
         run: CGO_ENABLED=0 go build -o /tmp/gotunnel ./cmd/gotunnel
+
+      - name: Package Linux test archives
+        run: |
+          set -euo pipefail
+          MODULE="github.com/sahmadiut/gotunnel"
+          VERSION="ci-${GITHUB_SHA::7}"
+          COMMIT="${GITHUB_SHA::7}"
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          LDFLAGS="-s -w -X ${MODULE}/internal/cli.Version=${VERSION} -X ${MODULE}/internal/cli.Commit=${COMMIT} -X ${MODULE}/internal/cli.BuildDate=${BUILD_DATE}"
+
+          mkdir -p dist
+
+          for GOARCH in amd64 arm64; do
+            STAGE="dist/stage_linux_${GOARCH}"
+            mkdir -p "${STAGE}/configs" "${STAGE}/deploy"
+
+            CGO_ENABLED=0 GOOS=linux GOARCH="${GOARCH}" \
+              go build -trimpath -ldflags "${LDFLAGS}" \
+              -o "${STAGE}/gotunnel" ./cmd/gotunnel
+
+            cp README.md "${STAGE}/"
+            cp configs/edge.example.yaml configs/exit.example.yaml "${STAGE}/configs/"
+            cp deploy/gotunnel-edge.service deploy/gotunnel-exit.service "${STAGE}/deploy/"
+
+            ARCHIVE="gotunnel_${VERSION}_linux_${GOARCH}.tar.gz"
+            tar -C "${STAGE}" -czf "dist/${ARCHIVE}" .
+            rm -rf "${STAGE}"
+          done
+
+          (cd dist && sha256sum *.tar.gz > checksums.txt)
+          ls -lh dist/
+
+      - name: Upload Linux test builds
+        uses: actions/upload-artifact@v4
+        with:
+          name: gotunnel-linux-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
