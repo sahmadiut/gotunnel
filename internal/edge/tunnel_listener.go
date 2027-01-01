@@ -13,6 +13,7 @@ import (
 
 	"github.com/sahmadiut/gotunnel/internal/config"
 	gtcrypto "github.com/sahmadiut/gotunnel/internal/crypto"
+	"github.com/sahmadiut/gotunnel/internal/link"
 	"github.com/sahmadiut/gotunnel/internal/mux"
 	"github.com/sahmadiut/gotunnel/internal/protocol"
 	"github.com/sahmadiut/gotunnel/internal/transport"
@@ -37,6 +38,8 @@ type TunnelListener struct {
 	decoySem       chan struct{}
 
 	ln         net.Listener
+	icmpLn     *link.ICMPListener
+	boundAddr  net.Addr
 	connSeq    atomic.Uint64
 	wg         sync.WaitGroup
 	mu         sync.Mutex
@@ -130,8 +133,32 @@ func (t *TunnelListener) DecoyRouter() *transport.DecoyRouter {
 	return t.decoy
 }
 
-// Listen binds the Edge tunnel TCP listener using Linux/platform socket options.
+// Listening reports whether the tunnel acceptor has been bound.
+func (t *TunnelListener) Listening() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.ln != nil || t.icmpLn != nil
+}
+
+// Listen binds the Edge tunnel TCP or ICMP listener.
 func (t *TunnelListener) Listen(ctx context.Context) (net.Addr, error) {
+	if config.IsICMP(t.cfg.Link.Transport) {
+		icmpLn, err := link.ListenICMP([]byte(t.cfg.Auth.Secret), t.cfg.Link.ICMPMTU)
+		if err != nil {
+			return nil, err
+		}
+		host := t.cfg.Listen.PublicHost
+		if host == "" {
+			host = t.cfg.Listen.TunnelAddr
+		}
+		addr := icmpListenAddr{host: host}
+		t.mu.Lock()
+		t.icmpLn = icmpLn
+		t.boundAddr = addr
+		t.mu.Unlock()
+		return addr, nil
+	}
+
 	lc := transport.NewListenConfig(transport.SocketOptions{
 		TCPUserTimeout:    t.cfg.Resilience.TCPUserTimeout.Std(),
 		KeepAliveIdle:     t.cfg.Resilience.TCPKeepaliveIdle.Std(),
@@ -144,26 +171,34 @@ func (t *TunnelListener) Listen(ctx context.Context) (net.Addr, error) {
 	}
 	t.mu.Lock()
 	t.ln = ln
+	t.boundAddr = ln.Addr()
 	t.mu.Unlock()
 	return ln.Addr(), nil
 }
+
+type icmpListenAddr struct{ host string }
+
+func (a icmpListenAddr) Network() string { return "icmp" }
+func (a icmpListenAddr) String() string  { return a.host }
 
 // Serve accepts incoming tunnel connections until ctx is cancelled or Close is called.
 // Active sessions remain alive until the caller completes graceful Drain and calls CancelConnections.
 func (t *TunnelListener) Serve(ctx context.Context) error {
 	t.mu.Lock()
 	ln := t.ln
+	icmpLn := t.icmpLn
 	connCtx, connCancel := context.WithCancel(context.Background())
 	t.connCancel = connCancel
 	t.mu.Unlock()
 
-	if ln == nil {
+	if ln == nil && icmpLn == nil {
 		if _, err := t.Listen(ctx); err != nil {
 			connCancel()
 			return err
 		}
 		t.mu.Lock()
 		ln = t.ln
+		icmpLn = t.icmpLn
 		t.mu.Unlock()
 	}
 
@@ -171,6 +206,10 @@ func (t *TunnelListener) Serve(ctx context.Context) error {
 		_ = t.Close()
 	})
 	defer stop()
+
+	if icmpLn != nil {
+		return t.serveICMP(ctx, connCtx, icmpLn)
+	}
 
 	for {
 		rawConn, err := ln.Accept()
@@ -200,12 +239,43 @@ func (t *TunnelListener) Serve(ctx context.Context) error {
 	}
 }
 
+func (t *TunnelListener) serveICMP(ctx context.Context, connCtx context.Context, icmpLn *link.ICMPListener) error {
+	for {
+		rawConn, err := icmpLn.Accept()
+		if err != nil {
+			if ctx.Err() != nil || t.isClosed() {
+				return nil
+			}
+			t.logger.Debug("icmp tunnel accept error", "err", err)
+			continue
+		}
+		if t.unauthSem != nil {
+			select {
+			case t.unauthSem <- struct{}{}:
+			default:
+				t.RejectedUnauth.Add(1)
+				_ = rawConn.Close()
+				continue
+			}
+		}
+		t.wg.Add(1)
+		go func(c net.Conn) {
+			defer t.wg.Done()
+			t.handleAccepted(connCtx, c, false)
+		}(rawConn)
+	}
+}
+
 // Close closes the underlying listener (stopping new tunnel connections).
 func (t *TunnelListener) Close() error {
 	t.mu.Lock()
 	t.closed = true
 	ln := t.ln
+	icmpLn := t.icmpLn
 	t.mu.Unlock()
+	if icmpLn != nil {
+		return icmpLn.Close()
+	}
 	if ln != nil {
 		return ln.Close()
 	}
@@ -304,6 +374,10 @@ func (t *TunnelListener) enterDecoy(conn net.Conn, releaseUnauth func()) (func()
 }
 
 func (t *TunnelListener) handleConn(ctx context.Context, rawConn net.Conn) {
+	t.handleAccepted(ctx, rawConn, true)
+}
+
+func (t *TunnelListener) handleAccepted(ctx context.Context, rawConn net.Conn, camouflage bool) {
 	unauthReleased := false
 	releaseUnauth := func() {
 		if !unauthReleased && t.unauthSem != nil {
@@ -317,27 +391,31 @@ func (t *TunnelListener) handleConn(ctx context.Context, rawConn net.Conn) {
 		remoteAddr = rawConn.RemoteAddr().String()
 	}
 
-	peeked, info, err := transport.InspectClientHello(rawConn, t.cfg.Decoy.PeekTimeout.Std())
-	if err != nil {
-		_ = rawConn.Close()
-		return
-	}
-
-	// Stage 1: Non-TLS or non-ECH traffic splices directly to L4 TLS decoy.
-	if !info.IsTLS || !info.HasECH {
-		releaseDecoy, ok := t.enterDecoy(peeked, releaseUnauth)
-		if !ok {
+	stream := rawConn
+	if camouflage {
+		peeked, info, err := transport.InspectClientHello(rawConn, t.cfg.Decoy.PeekTimeout.Std())
+		if err != nil {
+			_ = rawConn.Close()
 			return
 		}
-		defer releaseDecoy()
-		_ = t.decoy.SpliceToTLSDecoy(ctx, peeked)
-		return
+
+		// Stage 1: Non-TLS or non-ECH traffic splices directly to L4 TLS decoy.
+		if !info.IsTLS || !info.HasECH {
+			releaseDecoy, ok := t.enterDecoy(peeked, releaseUnauth)
+			if !ok {
+				return
+			}
+			defer releaseDecoy()
+			_ = t.decoy.SpliceToTLSDecoy(ctx, peeked)
+			return
+		}
+		stream = peeked
 	}
 
 	// TLS 1.3 + ECH termination with strict handshake deadline so stalled probes release unauthSem promptly.
-	tlsConn := tls.Server(peeked, t.tlsCfg)
+	tlsConn := tls.Server(stream, t.tlsCfg)
 	hsCtx, hsCancel := context.WithTimeout(ctx, t.handshakeTimeout())
-	err = tlsConn.HandshakeContext(hsCtx)
+	err := tlsConn.HandshakeContext(hsCtx)
 	hsCancel()
 	if err != nil {
 		_ = tlsConn.Close()
@@ -422,6 +500,10 @@ func (t *TunnelListener) handleConn(ctx context.Context, rawConn net.Conn) {
 }
 
 func (t *TunnelListener) handleInboundExitStream(ctx context.Context, st mux.MuxStream) {
+	handleInboundExitStream(ctx, t.control, st)
+}
+
+func handleInboundExitStream(ctx context.Context, control *ControlServer, st mux.MuxStream) {
 	// Briefly peek for an immediate data-path echo probe header (sent by Exit `gotunnel ping`).
 	// Control streams wait for Edge's MsgPortSync first, so they time out immediately after 15ms
 	// and fall through to ControlServer.ServeStream with zero breaking changes for older peers.
@@ -451,5 +533,5 @@ func (t *TunnelListener) handleInboundExitStream(ctx context.Context, st mux.Mux
 			return
 		}
 	}
-	t.control.ServeStream(ctx, st)
+	control.ServeStream(ctx, st)
 }

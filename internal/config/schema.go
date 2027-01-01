@@ -16,7 +16,15 @@ const (
 	TLSEngineUTLS   = "utls"
 	TLSEngineStdlib = "stdlib"
 
+	TopologyReverse = "reverse"
+	TopologyDirect  = "direct"
+
+	TransportTLS  = "tls"
+	TransportICMP = "icmp"
+
 	DefaultMaxTotalListeners = 2048
+	DefaultICMPMTU           = 1200
+	DefaultICMPPoolSize      = 4
 )
 
 // Duration wraps time.Duration for clean YAML and text marshaling/unmarshaling (e.g. "10s", "200ms").
@@ -74,9 +82,19 @@ func (d *Duration) UnmarshalText(text []byte) error {
 	return nil
 }
 
+// LinkConfig selects tunnel topology, underlay transport, and ICMP fallback parameters.
+type LinkConfig struct {
+	Topology         string   `yaml:"topology,omitempty"`
+	Transport        string   `yaml:"transport,omitempty"`
+	PeerAddr         string   `yaml:"peer_addr,omitempty"`
+	ICMPPollInterval Duration `yaml:"icmp_poll_interval,omitempty"`
+	ICMPMTU          int      `yaml:"icmp_mtu,omitempty"`
+}
+
 // EdgeConfig represents the full YAML configuration for a GoTunnel Edge node.
 type EdgeConfig struct {
 	Mode        string                `yaml:"mode"`
+	Link        LinkConfig            `yaml:"link,omitempty"`
 	Listen      EdgeListenConfig      `yaml:"listen"`
 	TLS         EdgeTLSConfig         `yaml:"tls"`
 	Auth        EdgeAuthConfig        `yaml:"auth"`
@@ -98,15 +116,19 @@ type EdgeListenConfig struct {
 }
 
 // EdgeTLSConfig configures Edge TLS certificates and static ECH parameters.
+// Engine, Fingerprint, and InsecureSkipVerify are used when Edge dials Exit (direct topology).
 type EdgeTLSConfig struct {
-	CertFile      string `yaml:"cert_file"`
-	KeyFile       string `yaml:"key_file"`
-	OuterCertFile string `yaml:"outer_cert_file,omitempty"`
-	OuterKeyFile  string `yaml:"outer_key_file,omitempty"`
-	InnerSNI      string `yaml:"inner_sni"`
-	OuterSNI      string `yaml:"outer_sni"`
-	ECHConfigList string `yaml:"ech_config_list"`
-	ECHPrivateKey string `yaml:"ech_private_key"`
+	CertFile           string `yaml:"cert_file"`
+	KeyFile            string `yaml:"key_file"`
+	OuterCertFile      string `yaml:"outer_cert_file,omitempty"`
+	OuterKeyFile       string `yaml:"outer_key_file,omitempty"`
+	InnerSNI           string `yaml:"inner_sni"`
+	OuterSNI           string `yaml:"outer_sni"`
+	ECHConfigList      string `yaml:"ech_config_list"`
+	ECHPrivateKey      string `yaml:"ech_private_key"`
+	Engine             string `yaml:"engine,omitempty"`
+	Fingerprint        string `yaml:"fingerprint,omitempty"`
+	InsecureSkipVerify bool   `yaml:"insecure_skip_verify,omitempty"`
 }
 
 // EdgeAuthConfig configures Edge EKM-HMAC authentication and replay protection.
@@ -141,9 +163,11 @@ type ForwardRuleConfig struct {
 
 // EdgePoolConfig configures multiplexer and connection pool limits on Edge.
 type EdgePoolConfig struct {
-	Mux            string `yaml:"mux"`
-	MinConnections int    `yaml:"min_connections"`
-	MaxConnections int    `yaml:"max_connections"`
+	Mux            string   `yaml:"mux"`
+	MinConnections int      `yaml:"min_connections"`
+	MaxConnections int      `yaml:"max_connections"`
+	Size           int      `yaml:"size,omitempty"`
+	DialTimeout    Duration `yaml:"dial_timeout,omitempty"`
 }
 
 // EdgePerformanceConfig configures buffer sizes and listener caps on Edge.
@@ -163,9 +187,16 @@ type EdgePerformanceConfig struct {
 	MaxTotalListeners   int `yaml:"max_total_listeners"`
 }
 
+// ExitListenConfig configures the Exit tunnel listener used in direct topology.
+type ExitListenConfig struct {
+	TunnelAddr string `yaml:"tunnel_addr,omitempty"`
+}
+
 // ExitConfig represents the full YAML configuration for a GoTunnel Exit node.
 type ExitConfig struct {
 	Mode            string                    `yaml:"mode"`
+	Link            LinkConfig                `yaml:"link,omitempty"`
+	Listen          ExitListenConfig          `yaml:"listen,omitempty"`
 	Server          ExitServerConfig          `yaml:"server"`
 	TLS             ExitTLSConfig             `yaml:"tls"`
 	Auth            ExitAuthConfig            `yaml:"auth"`
@@ -183,12 +214,16 @@ type ExitServerConfig struct {
 }
 
 // ExitTLSConfig configures Exit TLS dialer engine, uTLS fingerprint, and static ECH config.
+// CertFile, KeyFile, and ECHPrivateKey are required when Exit is the TLS server (direct topology).
 type ExitTLSConfig struct {
 	Engine             string `yaml:"engine"`
 	Fingerprint        string `yaml:"fingerprint"`
 	InnerSNI           string `yaml:"inner_sni"`
 	OuterSNI           string `yaml:"outer_sni"`
 	ECHConfigList      string `yaml:"ech_config_list"`
+	ECHPrivateKey      string `yaml:"ech_private_key,omitempty"`
+	CertFile           string `yaml:"cert_file,omitempty"`
+	KeyFile            string `yaml:"key_file,omitempty"`
 	InsecureSkipVerify bool   `yaml:"insecure_skip_verify"`
 }
 

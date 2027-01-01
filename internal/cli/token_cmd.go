@@ -30,6 +30,16 @@ func newTokenCmd() *cobra.Command {
 			fmt.Fprintf(out, "Inner SNI:       %s\n", payload.InnerSNI)
 			fmt.Fprintf(out, "Outer SNI:       %s\n", payload.OuterSNI)
 			fmt.Fprintf(out, "ECH Config List: %s\n", payload.ECHConfigList)
+			topology := payload.Topology
+			if topology == "" {
+				topology = config.TopologyReverse
+			}
+			transport := payload.Transport
+			if transport == "" {
+				transport = config.TransportTLS
+			}
+			fmt.Fprintf(out, "Topology:        %s\n", topology)
+			fmt.Fprintf(out, "Transport:       %s\n", transport)
 			return nil
 		},
 	}

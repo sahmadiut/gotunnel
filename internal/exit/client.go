@@ -14,6 +14,7 @@ import (
 	"github.com/sahmadiut/gotunnel/internal/admin"
 	"github.com/sahmadiut/gotunnel/internal/config"
 	gtcrypto "github.com/sahmadiut/gotunnel/internal/crypto"
+	"github.com/sahmadiut/gotunnel/internal/link"
 	"github.com/sahmadiut/gotunnel/internal/logging"
 	"github.com/sahmadiut/gotunnel/internal/mux"
 	"github.com/sahmadiut/gotunnel/internal/protocol"
@@ -25,7 +26,8 @@ type Client struct {
 	cfg           *config.ExitConfig
 	echConfigList []byte
 	forwarder     *Forwarder
-	pool          *PoolManager
+	pool          sessionHub
+	directLn      *exitTunnelListener
 	control       *ControlClient
 	adminSrv      *admin.Server
 	rateSampler   *admin.RateSampler
@@ -73,36 +75,41 @@ func NewClient(cfg *config.ExitConfig, logger *slog.Logger) (*Client, error) {
 		commit:        "none",
 	}
 
-	backoffCfg := BackoffConfig{
-		BaseDelay:    cfg.Pool.ReconnectMinBackoff.Std(),
-		MaxDelay:     cfg.Pool.ReconnectMaxBackoff.Std(),
-		Multiplier:   cfg.Pool.ReconnectMultiplier,
-		HealthyReset: defaultHealthyReset,
+	if config.IsDirect(cfg.Link.Topology) {
+		c.pool = NewAcceptPool(cfg.Pool.Size)
+	} else {
+		backoffCfg := BackoffConfig{
+			BaseDelay:    cfg.Pool.ReconnectMinBackoff.Std(),
+			MaxDelay:     cfg.Pool.ReconnectMaxBackoff.Std(),
+			Multiplier:   cfg.Pool.ReconnectMultiplier,
+			HealthyReset: defaultHealthyReset,
+		}
+		dialPool := NewPoolManager(
+			cfg.Pool.Size,
+			cfg.Pool.Prewarm,
+			backoffCfg,
+			c.dialSlot,
+			c.serveSlot,
+			logger,
+		)
+		dialPool.SetLogMeta(PoolLogMeta{
+			ServerAddr:          cfg.Server.Addr,
+			Mux:                 cfg.Pool.Mux,
+			TLSEngine:           cfg.TLS.Engine,
+			DialSummaryInterval: defaultDialSummaryInterval,
+		})
+		dialPool.SetLiveness(LivenessConfig{
+			SuspectAfter: cfg.Resilience.SuspectAfter.Std(),
+			DeadAfter:    cfg.Resilience.DeadAfter.Std(),
+		})
+		dialPool.SetRotation(RotationConfig{
+			MinAge:             cfg.Pool.RotationMinAge.Std(),
+			MaxAge:             cfg.Pool.RotationMaxAge.Std(),
+			MaxDrainingPerSlot: defaultMaxDrainingPerSlot,
+		})
+		dialPool.SetStagger(100*time.Millisecond, 500*time.Millisecond)
+		c.pool = dialPool
 	}
-	c.pool = NewPoolManager(
-		cfg.Pool.Size,
-		cfg.Pool.Prewarm,
-		backoffCfg,
-		c.dialSlot,
-		c.serveSlot,
-		logger,
-	)
-	c.pool.SetLogMeta(PoolLogMeta{
-		ServerAddr:          cfg.Server.Addr,
-		Mux:                 cfg.Pool.Mux,
-		TLSEngine:           cfg.TLS.Engine,
-		DialSummaryInterval: defaultDialSummaryInterval,
-	})
-	c.pool.SetLiveness(LivenessConfig{
-		SuspectAfter: cfg.Resilience.SuspectAfter.Std(),
-		DeadAfter:    cfg.Resilience.DeadAfter.Std(),
-	})
-	c.pool.SetRotation(RotationConfig{
-		MinAge:             cfg.Pool.RotationMinAge.Std(),
-		MaxAge:             cfg.Pool.RotationMaxAge.Std(),
-		MaxDrainingPerSlot: defaultMaxDrainingPerSlot,
-	})
-	c.pool.SetStagger(100*time.Millisecond, 500*time.Millisecond)
 	c.control = NewControlClient(
 		c.pool,
 		c.forwarder,
@@ -142,8 +149,25 @@ func (c *Client) Forwarder() *Forwarder { return c.forwarder }
 // Control returns Exit's ControlClient.
 func (c *Client) Control() *ControlClient { return c.control }
 
-// Pool returns Exit's supervised PoolManager.
-func (c *Client) Pool() *PoolManager { return c.pool }
+// SessionHub is the Exit session pool used by reverse dialing or direct accepting.
+type sessionHub interface {
+	SetLogMeta(PoolLogMeta)
+	SetLiveness(LivenessConfig)
+	SetRotation(RotationConfig)
+	SetStagger(time.Duration, time.Duration)
+	Start(context.Context)
+	StopReconnecting()
+	Close()
+	TargetPoolSize() int
+	HealthySessions() []mux.MuxSession
+	AcquireLeastLoaded() (NamedSession, error)
+	AllNonDrainingSessions() []NamedSession
+	SessionSnapshots(time.Time) []admin.SessionStatus
+	Stats() PoolManagerStats
+}
+
+// Pool returns Exit's session hub.
+func (c *Client) Pool() sessionHub { return c.pool }
 
 // RateSampler returns Exit's live throughput sampler.
 func (c *Client) RateSampler() *admin.RateSampler { return c.rateSampler }
@@ -389,7 +413,14 @@ func (c *Client) Start(_ context.Context) error {
 
 	c.rateSampler.Start(stopCtx)
 	c.logStartupSummary()
-	c.pool.Start(stopCtx)
+	if config.IsDirect(c.cfg.Link.Topology) {
+		if err := c.startDirectListener(stopCtx); err != nil {
+			stopCancel()
+			return err
+		}
+	} else {
+		c.pool.Start(stopCtx)
+	}
 
 	c.wg.Add(1)
 	go func() {
@@ -447,6 +478,9 @@ func (c *Client) Shutdown() {
 			stopCancel()
 		}
 		c.rateSampler.Stop()
+		if c.directLn != nil {
+			_ = c.directLn.Close()
+		}
 		c.pool.Close()
 		c.wg.Wait()
 
@@ -459,7 +493,7 @@ func (c *Client) Shutdown() {
 }
 
 func (c *Client) dialSlot(ctx context.Context, _ int, role byte) (mux.MuxSession, error) {
-	tlsConn, err := gtcrypto.DialTLS(ctx, c.cfg.Server.Addr, gtcrypto.DialConfig{
+	dialCfg := gtcrypto.DialConfig{
 		Engine:             c.cfg.TLS.Engine,
 		Fingerprint:        c.cfg.TLS.Fingerprint,
 		InnerSNI:           c.cfg.TLS.InnerSNI,
@@ -467,9 +501,29 @@ func (c *Client) dialSlot(ctx context.Context, _ int, role byte) (mux.MuxSession
 		ECHConfigList:      c.echConfigList,
 		InsecureSkipVerify: c.cfg.TLS.InsecureSkipVerify,
 		DialTimeout:        c.cfg.Pool.DialTimeout.Std(),
-	})
-	if err != nil {
-		return nil, err
+	}
+	var tlsConn gtcrypto.TLSConn
+	var err error
+	if config.IsICMP(c.cfg.Link.Transport) {
+		raw, dialErr := link.DialICMP(ctx, c.cfg.Server.Addr, link.Options{
+			Secret:       []byte(c.cfg.Auth.Secret),
+			MTU:          c.cfg.Link.ICMPMTU,
+			PollInterval: c.cfg.Link.ICMPPollInterval.Std(),
+			Timeout:      c.cfg.Pool.DialTimeout.Std(),
+		})
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		tlsConn, err = gtcrypto.HandshakeTLS(ctx, raw, dialCfg)
+		if err != nil {
+			_ = raw.Close()
+			return nil, err
+		}
+	} else {
+		tlsConn, err = gtcrypto.DialTLS(ctx, c.cfg.Server.Addr, dialCfg)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	if err := gtcrypto.ClientHandshake(tlsConn, tlsConn, gtcrypto.ClientAuthConfig{
