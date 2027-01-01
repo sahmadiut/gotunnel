@@ -51,7 +51,7 @@ If a sibling `checksums.txt` exists in the same directory as the archive, `insta
 - **Multiplexed Pool & Zero-Alloc Relay**: Uses `smux` v2 (8 MiB receive window, 1 MiB per-stream window, 32 KiB max frame size) over a supervised, staggered-dial multi-connection pool with 32 KiB `sync.Pool` bidirectional relay buffers, clean TCP half-close propagation with idle timeout, and a 6-byte binary stream header.
 - **First-Class Port Ranges & PROXY Protocol v2**: Single ports, contiguous 1:1 ranges, shifted ranges, many-to-one fan-in, `exclude_ports`, Exit-side `target_overrides`, and optional PROXY protocol v2 headers.
 - **Anti-DPI & Self-Healing Resilience**: Two-stage per-session liveness (`Suspect`/`Dead`), randomized control heartbeats with random padding, graceful background connection rotation, event-driven zero-polling `GraceQueue` on Edge, per-slot Exponential Backoff + Full Jitter with 5s Healthy Reset on Exit, anti-abuse connection caps (`limits`), graceful `Drain` on `SIGTERM`/`SIGINT`, and local Unix socket observability (`gotunnel status`).
-- **Alternate Link Modes for Restricted Networks**: Keep the default reverse TLS+ECH path, or switch `link.transport: icmp` (ChaCha20-Poly1305 + reliable stream + inner TLS) when TCP is blocked. `link.transport: https` carries the same inner TLS session inside ordinary HTTPS so Exit can connect directly or through a CDN. `link.topology: direct` makes Edge dial a listening Exit when inbound connections to Edge cannot land. Use `gotunnel probe --host <server>` to compare TCP, TLS, HTTPS, and ICMP reachability on each machine. UDP underlays are intentionally omitted.
+- **Alternate Link Modes for Restricted Networks**: Keep the default reverse TLS+ECH path, or switch `link.transport: icmp` (ChaCha20-Poly1305 + reliable stream + inner TLS) when TCP is blocked. `link.transport: https` carries the same inner TLS session inside ordinary HTTPS so Exit can connect directly or through a CDN. `link.topology: direct` makes Edge dial a listening Exit when inbound connections to Edge cannot land. Use `gotunnel probe --host <server>` for a one-shot check, or `gotunnel probe edge|exit --peer <other>` for a two-sided light and heavy test of TCP, TLS, HTTPS, and ICMP. UDP underlays are intentionally omitted.
 
 ## Restricted-Network Modes
 
@@ -60,8 +60,15 @@ Default deployments stay on **reverse + TLS**: Exit dials Edge over TCP/443-styl
 When a path is filtered, test each server, then change one YAML knob at a time:
 
 ```bash
-# Compare TCP connect, TLS handshake, HTTPS, and ICMP echo to a candidate server
+# One-shot reachability check (the remote side does not need a probe listener)
 gotunnel probe --host edge.example.com --port 2087
+
+# Two-sided probe like iperf: start both roles, then each side tests the other.
+# Stop the tunnel first if it already owns the same port. ICMP tests need root.
+# Edge:
+gotunnel probe edge --port 2087 --peer 203.0.113.10
+# Exit:
+gotunnel probe exit --port 2087 --peer 198.51.100.20
 ```
 
 ```yaml
